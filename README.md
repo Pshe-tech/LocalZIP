@@ -1,11 +1,13 @@
-# LocalZIP
+A local, standalone Android archiver in Material Design 3 style, operating strictly through the Storage Access Framework (SAF) with no network permissions, ads, or telemetry.
 
-Локальный, автономный Android-архиватор в стиле Material Design 3, работающий через **Storage Access Framework (SAF)** без сетевых разрешений, рекламы и телеметрии.
+Supported formats:
 
-## Поддерживаемые форматы
+Full support (read and write): zip, 7z, tar, gz, bz2, xz, lz4, zstd
 
-- **Полная поддержка (чтение и запись):** `zip`, `7z`, `tar`, `gz`, `bz2`, `xz`, `lz4`, `zstd`
-- **Режим только чтение (просмотр и распаковка):** `iso`, `cab`
-- **Редактирование (добавление и удаление файлов):** `zip`, `7z`, `tar`
-- **Шифрование AES-256:** `zip` и `7z`
-- *RAR намеренно не поддерживается (исключены проприетарные библиотеки).*
+Read-only mode (viewing and extraction): iso, cab
+
+Editing (adding and removing files): zip, 7z, tar
+
+AES-256 encryption: zip and 7z
+
+RAR is intentionally unsupported (proprietary libraries excluded)
