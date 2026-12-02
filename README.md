@@ -1,6 +1,6 @@
 # LocalZIP
 
-Локальный, полностью автономный Android-архиватор в стиле Material You (Material Design 3), работающий строго через **Storage Access Framework (SAF)** без сетевых разрешений, рекламы и телеметрии.
+Локальный, автономный Android-архиватор в стиле Material Design 3, работающий через **Storage Access Framework (SAF)** без сетевых разрешений, рекламы и телеметрии.
 
 ## Поддерживаемые форматы (10)
 
