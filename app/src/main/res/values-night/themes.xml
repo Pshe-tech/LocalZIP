@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.SevenZipMobile" parent="android:Theme.Material.NoActionBar" />
+
+    <style name="Theme.SevenZipMobile.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#1B2B42</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_round</item>
+        <item name="postSplashScreenTheme">@style/Theme.SevenZipMobile</item>
+    </style>
+
+</resources>

@@ -1,0 +1,8 @@
+{
+  "name": "LocalZIP",
+  "description": "Локальный файловый архиватор для Android (zip, 7z, tar, gz, bz2, xz, lz4, zstd, iso, cab) с поддержкой SAF и AES-256.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
