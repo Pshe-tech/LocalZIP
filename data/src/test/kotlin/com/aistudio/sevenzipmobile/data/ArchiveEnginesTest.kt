@@ -7,6 +7,7 @@ import com.aistudio.sevenzipmobile.data.engine.SevenZipArchiveEngine
 import com.aistudio.sevenzipmobile.data.engine.StreamArchiveEngine
 import com.aistudio.sevenzipmobile.data.engine.ZipArchiveEngine
 import com.aistudio.sevenzipmobile.data.preview.PreviewCacheManager
+import com.aistudio.sevenzipmobile.data.security.KeystoreCipher
 import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
@@ -867,6 +868,70 @@ class ArchiveEnginesTest {
 
         manager.deleteSlot(slot3.cacheToken)
         assertFalse(slot3.file.exists())
+    }
+
+    @Test
+    fun `keystore cipher fallback encrypts and decrypts unicode passwords across instances and rejects tampering`() {
+        val fallbackDir = tempFolder.newFolder("keystore_fallback_test")
+        val cipherA = KeystoreCipher(fallbackKeyDir = fallbackDir, forceFallbackForTesting = true)
+        val original = "Надёжный_Пароль_2026!@#".toCharArray()
+
+        val encrypted = cipherA.encrypt(original)
+        assertTrue(encrypted.ivBase64.startsWith("fb:"))
+
+        val cipherB = KeystoreCipher(fallbackKeyDir = fallbackDir, forceFallbackForTesting = true)
+        val decrypted = cipherB.decrypt(encrypted.ivBase64, encrypted.ciphertextBase64)
+        assertEquals("Надёжный_Пароль_2026!@#", String(decrypted))
+
+        val rawCipherBytes = java.util.Base64.getDecoder().decode(encrypted.ciphertextBase64)
+        rawCipherBytes[rawCipherBytes.lastIndex] = (rawCipherBytes.last().toInt() xor 0xFF).toByte()
+        val tamperedBase64 = java.util.Base64.getEncoder().encodeToString(rawCipherBytes)
+        assertThrows(Exception::class.java) {
+            cipherB.decrypt(encrypted.ivBase64, tamperedBase64)
+        }
+    }
+
+    @Test
+    fun `stream engine detects inner tar ustar header when compound archive lacks tar filename stem`() {
+        val rawTar = File(tempFolder.root, "inner_pack.tar")
+        val cyrillicContent = "Содержимое файла внутри переименованного tar.gz".toByteArray(Charsets.UTF_8)
+        rawTar.outputStream().use { out ->
+            streamEngine.create(
+                outputStream = out,
+                format = ArchiveFormat.TAR,
+                sources = listOf(inputSource("папка/файл_данных.txt", cyrillicContent)),
+                isCancelled = { false },
+                observer = noopObserver,
+            )
+        }
+
+        val disguisedTgz = File(tempFolder.root, "provider_attachment_991.gz")
+        disguisedTgz.outputStream().use { out ->
+            streamEngine.create(
+                outputStream = out,
+                format = ArchiveFormat.GZIP,
+                sources = listOf(inputSource("inner_pack.tar", rawTar.readBytes())),
+                isCancelled = { false },
+                observer = noopObserver,
+            )
+        }
+
+        val listed = streamEngine.listContents(disguisedTgz, ArchiveFormat.GZIP, disguisedTgz.name, null)
+        assertEquals(listOf("папка/файл_данных.txt"), listed.map { it.path })
+
+        val outDir = tempFolder.newFolder("extract_disguised_tgz")
+        val extracted = streamEngine.extract(
+            archiveFile = disguisedTgz,
+            format = ArchiveFormat.GZIP,
+            fileName = disguisedTgz.name,
+            target = FileExtractionTarget(outDir),
+            selectedPaths = null,
+            password = null,
+            isCancelled = { false },
+            observer = noopObserver,
+        )
+        assertEquals(1, extracted)
+        assertEquals(sha256(cyrillicContent), sha256(File(outDir, "папка/файл_данных.txt").readBytes()))
     }
 
     private fun inputSource(path: String, bytes: ByteArray) = ArchiveInputSource(

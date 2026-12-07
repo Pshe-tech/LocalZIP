@@ -2,6 +2,7 @@ package com.aistudio.sevenzipmobile.domain.preview
 
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
 object PreviewContentClassifier {
@@ -112,6 +113,7 @@ object PreviewContentClassifier {
     fun isLikelyTextBytes(bytes: ByteArray, length: Int = bytes.size): Boolean {
         val limit = length.coerceIn(0, bytes.size)
         if (limit == 0) return true
+        if (hasUtf16Bom(bytes, limit)) return true
         var suspiciousControl = 0
         for (i in 0 until limit) {
             val b = bytes[i].toInt() and 0xFF
@@ -147,16 +149,74 @@ object PreviewContentClassifier {
                 offset += read
             }
         }
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPLACE)
-            .onUnmappableCharacter(CodingErrorAction.REPLACE)
-        val decoded = decoder.decode(ByteBuffer.wrap(buffer, 0, offset)).toString()
+        val decoded = decodeTextSmart(buffer, offset)
         return BoundedTextResult(
             text = decoded,
             isTruncated = totalLen > cap,
             displayedBytes = offset.toLong(),
         )
     }
+
+    private fun decodeTextSmart(bytes: ByteArray, length: Int): String {
+        if (length >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            return decodeReplacing(bytes, 3, length - 3, Charsets.UTF_8)
+        }
+        if (length >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            val evenLen = (length - 2) and -2
+            return decodeReplacing(bytes, 2, evenLen, Charsets.UTF_16LE)
+        }
+        if (length >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            val evenLen = (length - 2) and -2
+            return decodeReplacing(bytes, 2, evenLen, Charsets.UTF_16BE)
+        }
+        val strictUtf8 = tryStrictUtf8(bytes, length)
+        if (strictUtf8 != null) {
+            return strictUtf8
+        }
+        val cp1251 = runCatching { Charset.forName("windows-1251") }.getOrNull()
+        if (cp1251 != null) {
+            val candidate = String(bytes, 0, length, cp1251)
+            if (candidate.count { it in 'а'..'я' || it in 'А'..'Я' || it == 'ё' || it == 'Ё' } * 4 >=
+                bytes.take(length).count { (it.toInt() and 0xFF) >= 0x80 }
+            ) {
+                return candidate
+            }
+        }
+        return decodeReplacing(bytes, 0, length, Charsets.UTF_8)
+    }
+
+    private fun tryStrictUtf8(bytes: ByteArray, length: Int): String? {
+        val maxTrim = minOf(3, length)
+        for (trim in 0..maxTrim) {
+            val checkLen = length - trim
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val result = runCatching {
+                decoder.decode(ByteBuffer.wrap(bytes, 0, checkLen)).toString()
+            }.getOrNull()
+            if (result != null) return result
+        }
+        return null
+    }
+
+    private fun decodeReplacing(bytes: ByteArray, offset: Int, length: Int, charset: Charset): String {
+        if (length <= 0) return ""
+        val decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        return decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString()
+    }
+
+    private fun hasUtf16Bom(bytes: ByteArray, length: Int): Boolean =
+        length >= 2 && (
+            (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
+            )
 
     private fun readHeaderBytes(file: File): ByteArray {
         val size = minOf(file.length(), SNIFF_BYTES.toLong()).toInt().coerceAtLeast(0)

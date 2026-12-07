@@ -28,13 +28,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
 
-  // Hilt + WorkManager DI
   implementation(libs.hilt.android)
   ksp(libs.hilt.compiler)
   implementation(libs.androidx.hilt.work)
   ksp(libs.androidx.hilt.compiler)
 
-  // Compression & Archive engines (10 formats: zip, 7z, tar, gz, bz2, xz, lz4, zstd, iso, cab)
   implementation(libs.commons.compress)
   implementation(libs.zip4j)
   implementation(libs.tukaani.xz)

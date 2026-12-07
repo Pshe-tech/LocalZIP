@@ -1,5 +1,6 @@
 package com.aistudio.sevenzipmobile.domain.usecase
 
+import com.aistudio.sevenzipmobile.domain.model.ArchiveEntry
 import com.aistudio.sevenzipmobile.domain.model.ArchiveMetadata
 import com.aistudio.sevenzipmobile.domain.model.ArchiveResult
 import com.aistudio.sevenzipmobile.domain.model.BulkDeleteResult
@@ -20,6 +21,11 @@ class RecentArchivesUseCase @Inject constructor(
         }
         return result
     }
+
+    suspend fun listContents(
+        archiveUri: String,
+        password: CharArray? = null,
+    ): ArchiveResult<List<ArchiveEntry>> = repository.listContents(archiveUri, password)
 
     suspend fun removeRecent(uriString: String) {
         repository.removeRecentArchive(uriString)

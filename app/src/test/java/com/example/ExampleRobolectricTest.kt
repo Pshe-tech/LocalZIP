@@ -801,4 +801,123 @@ class ExampleRobolectricTest {
         assertEquals(1, extractClicks)
         assertEquals(1, deleteClicks)
     }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "ru-w320dp-h640dp-xxhdpi")
+    fun `home screen adapts cleanly at 200 percent font scale on narrow 320dp screen`() {
+        val sample = listOf(
+            ArchiveMetadata("content://1", "very_long_archive_name_2026_backup.zst", 4096L, ArchiveFormat.ZSTD, 1000L),
+        )
+        composeTestRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 2.0f),
+            ) {
+                SevenZipMobileTheme {
+                    HomeScreenContent(
+                        uiState = HomeUiState(
+                            allRecentArchives = sample,
+                            recentArchives = sample,
+                        ),
+                        onOpenArchiveClick = {},
+                        onCreateArchiveClick = {},
+                        onArchiveCardClick = {},
+                        onExtractArchiveClick = {},
+                        onRemoveRecentClick = {},
+                        onDismissError = {},
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("home_select_mode_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("open_archive_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("create_archive_fab").assertIsDisplayed()
+        val density = ApplicationProvider.getApplicationContext<Context>().resources.displayMetrics.density
+        val openBounds = composeTestRule.onNodeWithTag("open_archive_button").fetchSemanticsNode().boundsInRoot
+        org.junit.Assert.assertTrue(openBounds.height >= 54f * density)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "ru-w320dp-h640dp-xxhdpi")
+    fun `create archive sheet stacks file and folder buttons vertically at 160 percent font scale`() {
+        composeTestRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f),
+            ) {
+                SevenZipMobileTheme {
+                    com.aistudio.sevenzipmobile.ui.home.CreateArchiveBottomSheet(
+                        sources = emptyList(),
+                        selectedFormat = ArchiveFormat.ZIP,
+                        archiveName = "archive.zip",
+                        onFormatSelected = {},
+                        onArchiveNameChanged = {},
+                        onPickFilesClick = {},
+                        onPickFolderClick = {},
+                        onRemoveSource = {},
+                        onConfirmCreate = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        val filesBounds = composeTestRule.onNodeWithTag("pick_files_for_archive_button").fetchSemanticsNode().boundsInRoot
+        val folderBounds = composeTestRule.onNodeWithTag("pick_folder_for_archive_button").fetchSemanticsNode().boundsInRoot
+        org.junit.Assert.assertTrue(filesBounds.bottom <= folderBounds.top + 1f)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "ru-w720dp-h360dp-xhdpi")
+    fun `operation progress failed screen scrolls to done button in short landscape viewport at 160 percent font scale`() {
+        var doneClicks = 0
+        composeTestRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f),
+            ) {
+                SevenZipMobileTheme {
+                    OperationProgressContent(
+                        title = "Распаковка архива",
+                        progress = OperationProgress.Failed(
+                            operationType = OperationType.EXTRACT,
+                            error = ArchiveError.IoFailure(
+                                detail = "EIO: storage medium disconnected during write",
+                                technicalDetail = "IOException: EIO: storage medium disconnected during write",
+                            ),
+                        ),
+                        onCancelClick = {},
+                        onDoneClick = { doneClicks++ },
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("error_details_toggle").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("progress_done_button").performScrollTo().performClick()
+        assertEquals(1, doneClicks)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "ru")
+    fun `password dialog clears inline error message as soon as user edits password input`() {
+        composeTestRule.setContent {
+            SevenZipMobileTheme {
+                PasswordPromptDialog(
+                    archiveName = "secret.zip",
+                    isInvalidPassword = true,
+                    purpose = PasswordPromptPurpose.OpenArchive,
+                    onConfirm = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Неверный пароль. Проверьте ввод и повторите попытку.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("password_prompt_input").performTextInput("x")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Неверный пароль. Проверьте ввод и повторите попытку.").assertDoesNotExist()
+    }
 }

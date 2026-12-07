@@ -98,7 +98,12 @@ class MainActivity : ComponentActivity() {
     private fun extractArchiveUri(intent: Intent?): String? {
         if (intent == null) return null
         if (intent.action == Intent.ACTION_VIEW) {
-            return intent.data?.toString()
+            val directUri = intent.data
+            if (directUri != null) return directUri.toString()
+            val clip = intent.clipData
+            if (clip != null && clip.itemCount > 0) {
+                return clip.getItemAt(0)?.uri?.toString()
+            }
         }
         return null
     }

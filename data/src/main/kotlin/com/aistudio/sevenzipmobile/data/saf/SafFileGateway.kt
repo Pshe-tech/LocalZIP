@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.aistudio.sevenzipmobile.data.engine.ArchiveInputSource
@@ -37,6 +39,7 @@ class SafFileGateway @Inject constructor(
 
     fun tryTakePersistablePermission(uriString: String, writeable: Boolean = false) {
         val uri = Uri.parse(uriString)
+        if (uri.scheme == "file") return
         runCatching {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -62,16 +65,20 @@ class SafFileGateway @Inject constructor(
     }
 
     fun inspectArchiveMetadata(uriString: String): ArchiveMetadata? {
-        openInputStream(uriString).close()
+        val headerSample = readHeaderSample(uriString, ArchiveFormat.MAX_SIGNATURE_SNIFF_BYTES)
         val uri = Uri.parse(uriString)
         val (queriedName, size) = queryNameAndSize(uri)
+        val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
         val formatFromName = ArchiveFormat.fromFileName(queriedName)
-        val format = formatFromName ?: runCatching { formatFromMimeType(resolver.getType(uri)) }.getOrNull()
+        val format = formatFromName
+            ?: ArchiveFormat.fromMimeType(mimeType)
+            ?: ArchiveFormat.detectByHeader(headerSample)
             ?: return null
+        val preferredExt = ArchiveFormat.preferredExtensionForMimeType(mimeType, format)
         val displayName = when {
             queriedName.isNotBlank() && formatFromName != null -> queriedName
-            queriedName.isNotBlank() -> "$queriedName.${format.primaryExtension}"
-            else -> "archive.${format.primaryExtension}"
+            queriedName.isNotBlank() -> "$queriedName.$preferredExt"
+            else -> "archive.$preferredExt"
         }
         return ArchiveMetadata(
             uriString = uriString,
@@ -89,7 +96,7 @@ class SafFileGateway @Inject constructor(
                 val doc = DocumentFile.fromTreeUri(context, uri) ?: return@mapNotNull null
                 SafSourceItem(
                     uriString = uriStr,
-                    displayName = doc.name ?: "folder",
+                    displayName = doc.name?.takeIf { it.isNotBlank() } ?: "folder",
                     isDirectory = true,
                     sizeBytes = 0L,
                 )
@@ -115,17 +122,34 @@ class SafFileGateway @Inject constructor(
             if (isCancelled()) throw InterruptedOperationException()
             val uri = Uri.parse(source.uriString)
             if (source.isDirectory) {
-                val treeDoc = DocumentFile.fromTreeUri(context, uri) ?: continue
-                val rawRootName = treeDoc.name?.takeIf { it.isNotBlank() } ?: source.displayName
-                val rootName = deduplicateRootName(rawRootName, isDirectory = true, usedRootNames)
-                expanded += ArchiveInputSource(
-                    archiveRelativePath = rootName,
-                    isDirectory = true,
-                    sizeBytes = 0L,
-                    lastModifiedMillis = treeDoc.lastModified(),
-                    openStream = { ByteArrayInputStream(ByteArray(0)) },
-                )
-                walkDocumentTree(treeDoc, rootName, expanded, isCancelled)
+                if (uri.scheme == "file") {
+                    val dirFile = uri.path?.let(::File)?.takeIf { it.isDirectory } ?: continue
+                    val rootName = deduplicateRootName(
+                        rawName = dirFile.name.ifBlank { source.displayName },
+                        isDirectory = true,
+                        usedNamesLower = usedRootNames,
+                    )
+                    expanded += ArchiveInputSource(
+                        archiveRelativePath = rootName,
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModifiedMillis = dirFile.lastModified(),
+                        openStream = { ByteArrayInputStream(ByteArray(0)) },
+                    )
+                    walkFileDirectory(dirFile, rootName, expanded, isCancelled)
+                } else {
+                    val treeDoc = DocumentFile.fromTreeUri(context, uri) ?: continue
+                    val rawRootName = treeDoc.name?.takeIf { it.isNotBlank() } ?: source.displayName
+                    val rootName = deduplicateRootName(rawRootName, isDirectory = true, usedRootNames)
+                    expanded += ArchiveInputSource(
+                        archiveRelativePath = rootName,
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModifiedMillis = treeDoc.lastModified(),
+                        openStream = { ByteArrayInputStream(ByteArray(0)) },
+                    )
+                    walkDocumentTree(treeDoc, rootName, expanded, isCancelled)
+                }
             } else {
                 val (name, size) = queryNameAndSize(uri)
                 val safeName = deduplicateRootName(
@@ -133,12 +157,16 @@ class SafFileGateway @Inject constructor(
                     isDirectory = false,
                     usedNamesLower = usedRootNames,
                 )
-                val doc = DocumentFile.fromSingleUri(context, uri)
+                val lastMod = if (uri.scheme == "file") {
+                    uri.path?.let(::File)?.lastModified() ?: System.currentTimeMillis()
+                } else {
+                    DocumentFile.fromSingleUri(context, uri)?.lastModified() ?: System.currentTimeMillis()
+                }
                 expanded += ArchiveInputSource(
                     archiveRelativePath = safeName,
                     isDirectory = false,
                     sizeBytes = if (size > 0L) size else source.sizeBytes,
-                    lastModifiedMillis = doc?.lastModified() ?: System.currentTimeMillis(),
+                    lastModifiedMillis = lastMod,
                     openStream = {
                         openInputStream(source.uriString)
                     },
@@ -146,6 +174,130 @@ class SafFileGateway @Inject constructor(
             }
         }
         return expanded
+    }
+
+    fun openInputStream(uriString: String): InputStream {
+        val uri = Uri.parse(uriString)
+        return try {
+            if (uri.scheme == "file") {
+                val path = uri.path
+                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $uriString"))
+                File(path).inputStream()
+            } else {
+                resolver.openInputStream(uri)
+                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open input stream: $uriString"))
+            }
+        } catch (t: Throwable) {
+            throw translatePlatformIoThrowable(t)
+        }
+    }
+
+    fun openOutputStream(uriString: String): OutputStream =
+        openTruncatedOutputStream(Uri.parse(uriString), uriString)
+
+    fun createWorkTempFile(prefix: String, suffix: String): File {
+        val dir = File(context.cacheDir, WORK_TEMP_DIR_NAME).apply { mkdirs() }
+        return File.createTempFile(prefix, suffix, dir)
+    }
+
+    fun copyUriToTempFile(
+        uriString: String,
+        suffix: String,
+        isCancelled: () -> Boolean = { false },
+    ): File {
+        val tempFile = createWorkTempFile("in_", suffix)
+        try {
+            openInputStream(uriString).use { input ->
+                tempFile.outputStream().use { output ->
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        isCancelled = isCancelled,
+                        onChunkCopied = {},
+                    )
+                }
+            }
+            return tempFile
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw translatePlatformIoThrowable(t)
+        }
+    }
+
+    fun copyTempFileToUri(
+        tempFile: File,
+        destinationUriString: String,
+        isCancelled: () -> Boolean = { false },
+    ) {
+        if (isCancelled()) throw InterruptedOperationException()
+        val uri = Uri.parse(destinationUriString)
+        try {
+            if (uri.scheme == "file") {
+                val path = uri.path
+                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $destinationUriString"))
+                val destFile = File(path)
+                val staged = File.createTempFile(".commit_", ".tmp", destFile.parentFile?.apply { mkdirs() })
+                try {
+                    tempFile.inputStream().use { input ->
+                        staged.outputStream().use { output ->
+                            copyStreamWithProgress(
+                                input = input,
+                                output = output,
+                                isCancelled = isCancelled,
+                                onChunkCopied = {},
+                            )
+                        }
+                    }
+                    replaceFileAtomically(staged, destFile)
+                } finally {
+                    if (staged.exists()) staged.delete()
+                }
+                return
+            }
+            tempFile.inputStream().use { input ->
+                openTruncatedOutputStream(uri, destinationUriString).use { output ->
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        isCancelled = isCancelled,
+                        onChunkCopied = {},
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            throw translatePlatformIoThrowable(t)
+        }
+    }
+
+    fun createExtractionTarget(
+        destinationTreeUri: String,
+        isCancelled: () -> Boolean = { false },
+    ): ExtractionTarget {
+        val uri = Uri.parse(destinationTreeUri)
+        if (uri.scheme == "file") {
+            val path = uri.path
+                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid destination directory"))
+            return com.aistudio.sevenzipmobile.data.engine.FileExtractionTarget(File(path))
+        }
+        val rootDoc = DocumentFile.fromTreeUri(context, uri)
+            ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid destination tree URI"))
+        if (!rootDoc.canWrite()) {
+            throw ArchiveDomainException(ArchiveError.AccessDenied("Destination folder is not writable"))
+        }
+        return SafExtractionTarget(rootDoc, isCancelled)
+    }
+
+    private fun readHeaderSample(uriString: String, maxBytes: Int): ByteArray {
+        val buffer = ByteArray(maxBytes)
+        var offset = 0
+        openInputStream(uriString).use { input ->
+            while (offset < maxBytes) {
+                val read = input.read(buffer, offset, maxBytes - offset)
+                if (read <= 0) break
+                offset += read
+            }
+        }
+        return if (offset == buffer.size) buffer else buffer.copyOf(offset)
     }
 
     private fun deduplicateRootName(
@@ -167,6 +319,38 @@ class SafFileGateway @Inject constructor(
                 return candidate
             }
             counter++
+        }
+    }
+
+    private fun walkFileDirectory(
+        dir: File,
+        prefix: String,
+        out: MutableList<ArchiveInputSource>,
+        isCancelled: () -> Boolean,
+    ) {
+        if (isCancelled()) throw InterruptedOperationException()
+        val children = dir.listFiles().orEmpty()
+        for (child in children) {
+            if (isCancelled()) throw InterruptedOperationException()
+            val relPath = "$prefix/${child.name}"
+            if (child.isDirectory) {
+                out += ArchiveInputSource(
+                    archiveRelativePath = relPath,
+                    isDirectory = true,
+                    sizeBytes = 0L,
+                    lastModifiedMillis = child.lastModified(),
+                    openStream = { ByteArrayInputStream(ByteArray(0)) },
+                )
+                walkFileDirectory(child, relPath, out, isCancelled)
+            } else {
+                out += ArchiveInputSource(
+                    archiveRelativePath = relPath,
+                    isDirectory = false,
+                    sizeBytes = child.length().coerceAtLeast(0L),
+                    lastModifiedMillis = child.lastModified(),
+                    openStream = { child.inputStream() },
+                )
+            }
         }
     }
 
@@ -208,134 +392,94 @@ class SafFileGateway @Inject constructor(
         }
     }
 
-    fun openInputStream(uriString: String): InputStream {
-        val uri = Uri.parse(uriString)
-        if (uri.scheme == "file") {
-            val path = uri.path ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $uriString"))
-            return File(path).inputStream()
-        }
-        return resolver.openInputStream(uri)
-            ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open input stream: $uriString"))
-    }
-
-    fun openOutputStream(uriString: String): OutputStream =
-        openTruncatedOutputStream(Uri.parse(uriString), uriString)
-
     private fun openTruncatedOutputStream(uri: Uri, errorContext: String): OutputStream {
-        if (uri.scheme == "file") {
-            val path = uri.path
-                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $errorContext"))
-            val file = File(path)
-            file.parentFile?.mkdirs()
-            return file.outputStream()
-        }
-        runCatching { resolver.openOutputStream(uri, "rwt") }
-            .onFailure { if (it is SecurityException) throw it }
-            .getOrNull()?.let { return it }
-        runCatching { resolver.openOutputStream(uri, "wt") }
-            .onFailure { if (it is SecurityException) throw it }
-            .getOrNull()?.let { return it }
-        runCatching { resolver.openFileDescriptor(uri, "rw") }
-            .onFailure { if (it is SecurityException) throw it }
-            .getOrNull()?.let { pfd ->
-            try {
-                val fos = FileOutputStream(pfd.fileDescriptor)
-                runCatching { fos.channel.truncate(0L) }
-                return object : FilterOutputStream(fos) {
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        out.write(b, off, len)
-                    }
+        try {
+            if (uri.scheme == "file") {
+                val path = uri.path
+                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $errorContext"))
+                val file = File(path)
+                file.parentFile?.mkdirs()
+                return FileOutputStream(file, false)
+            }
 
-                    override fun close() {
-                        try {
-                            super.close()
-                        } finally {
-                            runCatching { pfd.close() }
+            val descriptor = openWritableDescriptor(uri)
+            if (descriptor != null) {
+                try {
+                    val fos = FileOutputStream(descriptor.fileDescriptor)
+                    runCatching {
+                        fos.channel.truncate(0L)
+                        fos.channel.position(0L)
+                    }
+                    return object : FilterOutputStream(fos) {
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            try {
+                                out.write(b, off, len)
+                            } catch (t: Throwable) {
+                                throw translatePlatformIoThrowable(t)
+                            }
+                        }
+
+                        override fun close() {
+                            try {
+                                runCatching { fos.fd.sync() }
+                                super.close()
+                            } finally {
+                                runCatching { descriptor.close() }
+                            }
                         }
                     }
-                }
-            } catch (t: Throwable) {
-                runCatching { pfd.close() }
-                throw t
-            }
-        }
-        return resolver.openOutputStream(uri)
-            ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open output stream: $errorContext"))
-    }
-
-    fun createWorkTempFile(prefix: String, suffix: String): File {
-        val dir = File(context.cacheDir, "archive_work").apply { mkdirs() }
-        return File.createTempFile(prefix, suffix, dir)
-    }
-
-    fun copyUriToTempFile(
-        uriString: String,
-        suffix: String,
-        isCancelled: () -> Boolean = { false },
-    ): File {
-        val tempFile = createWorkTempFile("in_", suffix)
-        try {
-            openInputStream(uriString).use { input ->
-                tempFile.outputStream().use { output ->
-                    copyStreamWithProgress(
-                        input = input,
-                        output = output,
-                        isCancelled = isCancelled,
-                        onChunkCopied = {},
-                    )
+                } catch (t: Throwable) {
+                    runCatching { descriptor.close() }
+                    throw t
                 }
             }
-            return tempFile
+
+            for (mode in listOf("wt", "rwt", "w")) {
+                val stream = runCatching { resolver.openOutputStream(uri, mode) }
+                    .onFailure { if (it is SecurityException) throw it }
+                    .getOrNull()
+                if (stream != null) return stream
+            }
+
+            return resolver.openOutputStream(uri)
+                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open output stream: $errorContext"))
         } catch (t: Throwable) {
-            tempFile.delete()
-            throw t
+            throw translatePlatformIoThrowable(t)
         }
     }
 
-    fun copyTempFileToUri(
-        tempFile: File,
-        destinationUriString: String,
-        isCancelled: () -> Boolean = { false },
-    ) {
-        if (isCancelled()) throw InterruptedOperationException()
-        val uri = Uri.parse(destinationUriString)
-        if (uri.scheme == "file") {
-            val path = uri.path
-                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $destinationUriString"))
-            val destFile = File(path)
-            val staged = File.createTempFile(".commit_", ".tmp", destFile.parentFile?.apply { mkdirs() })
-            try {
-                tempFile.copyTo(staged, overwrite = true)
-                replaceFileAtomically(staged, destFile)
-            } finally {
-                if (staged.exists()) staged.delete()
-            }
-            return
-        }
-        tempFile.inputStream().use { input ->
-            openTruncatedOutputStream(uri, destinationUriString).use { output ->
-                copyStreamWithProgress(
-                    input = input,
-                    output = output,
-                    isCancelled = { false },
-                    onChunkCopied = {},
-                )
-            }
-        }
-    }
+    private fun openWritableDescriptor(uri: Uri) =
+        runCatching { resolver.openFileDescriptor(uri, "rwt") }
+            .onFailure { if (it is SecurityException) throw it }
+            .getOrNull()
+            ?: runCatching { resolver.openFileDescriptor(uri, "rw") }
+                .onFailure { if (it is SecurityException) throw it }
+                .getOrNull()
 
-    fun createExtractionTarget(destinationTreeUri: String): ExtractionTarget {
-        val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(destinationTreeUri))
-            ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid destination tree URI"))
-        if (!rootDoc.canWrite()) {
-            throw ArchiveDomainException(ArchiveError.AccessDenied("Destination folder is not writable"))
+    private fun translatePlatformIoThrowable(throwable: Throwable): Throwable {
+        if (throwable is ArchiveDomainException || throwable is InterruptedOperationException) {
+            return throwable
         }
-        return SafExtractionTarget(rootDoc)
+        val errnoEx = generateSequence(throwable) { it.cause }
+            .filterIsInstance<ErrnoException>()
+            .firstOrNull()
+            ?: return throwable
+        val detail = "${errnoEx::class.java.simpleName}: ${errnoEx.message ?: errnoEx.functionName}"
+        return when (errnoEx.errno) {
+            OsConstants.ENOSPC,
+            OsConstants.EDQUOT,
+            OsConstants.EFBIG -> ArchiveDomainException(ArchiveError.InsufficientSpace(detail), throwable)
+            OsConstants.EACCES,
+            OsConstants.EPERM,
+            OsConstants.EROFS -> ArchiveDomainException(ArchiveError.AccessDenied(detail), throwable)
+            OsConstants.EIO -> ArchiveDomainException(ArchiveError.IoFailure(errnoEx.message, detail), throwable)
+            else -> throwable
+        }
     }
 
     private fun queryNameAndSize(uri: Uri): Pair<String, Long> {
         if (uri.scheme == "file") {
-            val file = uri.path?.let { File(it) }
+            val file = uri.path?.let(::File)
             if (file != null) {
                 return file.name to file.length().coerceAtLeast(0L)
             }
@@ -357,45 +501,30 @@ class SafFileGateway @Inject constructor(
             name = DocumentFile.fromSingleUri(context, uri)?.name.orEmpty()
         }
         if (name.isBlank()) {
-            name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+            name = Uri.decode(uri.lastPathSegment.orEmpty()).substringAfterLast('/').substringAfterLast(':')
         }
-        return name to size
-    }
-
-    private fun formatFromMimeType(mimeType: String?): ArchiveFormat? = when (mimeType?.lowercase()) {
-        "application/zip",
-        "application/x-zip-compressed" -> ArchiveFormat.ZIP
-        "application/x-7z-compressed" -> ArchiveFormat.SEVEN_Z
-        "application/x-tar" -> ArchiveFormat.TAR
-        "application/gzip",
-        "application/x-gzip",
-        "application/x-gtar",
-        "application/x-tgz" -> ArchiveFormat.GZIP
-        "application/x-bzip2",
-        "application/x-bzip" -> ArchiveFormat.BZIP2
-        "application/x-xz" -> ArchiveFormat.XZ
-        "application/x-lz4" -> ArchiveFormat.LZ4
-        "application/zstd",
-        "application/x-zstd" -> ArchiveFormat.ZSTD
-        "application/x-iso9660-image" -> ArchiveFormat.ISO
-        "application/vnd.ms-cab-compressed" -> ArchiveFormat.CAB
-        else -> null
+        return name.trim() to size.coerceAtLeast(0L)
     }
 
     private inner class SafExtractionTarget(
         private val rootDoc: DocumentFile,
+        private val isCancelled: () -> Boolean,
     ) : ExtractionTarget {
         private val dirCache = HashMap<String, DocumentFile>()
+        private val childCacheByDirKey = HashMap<String, MutableMap<String, DocumentFile>>()
 
         override fun ensureDirectory(relativePath: String) {
+            if (isCancelled()) throw InterruptedOperationException()
             val segments = ZipSlipGuard.sanitizeSegments(relativePath)
             resolveOrCreateDirectory(segments)
         }
 
         override fun openOutputStream(relativePath: String): OutputStream {
+            if (isCancelled()) throw InterruptedOperationException()
             val segments = ZipSlipGuard.sanitizeSegments(relativePath)
             val fileName = segments.last()
             val parentSegments = segments.dropLast(1)
+            val parentKey = parentSegments.joinToString("/")
             val parentDir = if (parentSegments.isEmpty()) {
                 rootDoc
             } else {
@@ -404,12 +533,13 @@ class SafFileGateway @Inject constructor(
             val extension = fileName.substringAfterLast('.', "").lowercase()
             val mimeType = MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(extension)
-                ?: "application/octet-stream"
+                ?: DEFAULT_BINARY_MIME
             val tempFile = createWorkTempFile("saf_extract_", ".tmp")
             return StagedOutputStream(tempFile) { stagedFile ->
                 commitStagedFileToSaf(
                     stagedFile = stagedFile,
                     parentDir = parentDir,
+                    parentKey = parentKey,
                     fileName = fileName,
                     mimeType = mimeType,
                     relativePath = relativePath,
@@ -420,49 +550,107 @@ class SafFileGateway @Inject constructor(
         private fun commitStagedFileToSaf(
             stagedFile: File,
             parentDir: DocumentFile,
+            parentKey: String,
             fileName: String,
             mimeType: String,
             relativePath: String,
         ) {
-            val existing = parentDir.findFile(fileName)?.takeIf { !it.isDirectory }
+            if (isCancelled()) throw InterruptedOperationException()
+            val childrenMap = getOrLoadChildren(parentKey, parentDir)
+            val safeLeaf = sanitizeSafLeafName(fileName)
+            val existing = (childrenMap[fileName] ?: childrenMap[safeLeaf])?.takeIf { !it.isDirectory }
             val targetDoc = existing
-                ?: parentDir.createFile(mimeType, fileName)
+                ?: createDocumentResilient(parentDir, mimeType, fileName, safeLeaf)
                 ?: throw IOException("Failed to create SAF file: $relativePath")
+            childrenMap[targetDoc.name ?: safeLeaf] = targetDoc
             val out = openTruncatedOutputStream(targetDoc.uri, relativePath)
             stagedFile.inputStream().use { input ->
                 out.use { output ->
                     copyStreamWithProgress(
                         input = input,
                         output = output,
-                        isCancelled = { false },
+                        isCancelled = isCancelled,
                         onChunkCopied = {},
                     )
                 }
             }
         }
 
+        private fun createDocumentResilient(
+            parentDir: DocumentFile,
+            mimeType: String,
+            originalName: String,
+            sanitizedName: String,
+        ): DocumentFile? =
+            parentDir.createFile(DEFAULT_BINARY_MIME, originalName)
+                ?: parentDir.createFile(mimeType, originalName)
+                ?: if (sanitizedName != originalName) {
+                    parentDir.createFile(DEFAULT_BINARY_MIME, sanitizedName)
+                        ?: parentDir.createFile(mimeType, sanitizedName)
+                } else {
+                    null
+                }
+
         private fun resolveOrCreateDirectory(segments: List<String>): DocumentFile {
             var current = rootDoc
+            var parentKey = ""
             val keyBuilder = StringBuilder()
             for (segment in segments) {
+                if (isCancelled()) throw InterruptedOperationException()
                 if (keyBuilder.isNotEmpty()) keyBuilder.append('/')
                 keyBuilder.append(segment)
-                val key = keyBuilder.toString()
-                val cached = dirCache[key]
+                val currentKey = keyBuilder.toString()
+                val cached = dirCache[currentKey]
                 if (cached != null) {
                     current = cached
+                    parentKey = currentKey
                     continue
                 }
-                val existing = current.findFile(segment)
-                val next = when {
-                    existing != null && existing.isDirectory -> existing
-                    else -> current.createDirectory(segment)
-                        ?: throw IOException("Failed to create SAF directory: $key")
-                }
-                dirCache[key] = next
+                val children = getOrLoadChildren(parentKey, current)
+                val safeSegment = sanitizeSafLeafName(segment)
+                val existing = (children[segment] ?: children[safeSegment])?.takeIf { it.isDirectory }
+                val next = existing
+                    ?: current.createDirectory(segment)
+                    ?: (if (safeSegment != segment) current.createDirectory(safeSegment) else null)
+                    ?: throw IOException("Failed to create SAF directory: $currentKey")
+                children[next.name ?: safeSegment] = next
+                dirCache[currentKey] = next
                 current = next
+                parentKey = currentKey
             }
             return current
         }
+
+        private fun getOrLoadChildren(
+            dirKey: String,
+            dir: DocumentFile,
+        ): MutableMap<String, DocumentFile> =
+            childCacheByDirKey.getOrPut(dirKey) {
+                val map = HashMap<String, DocumentFile>()
+                for (child in dir.listFiles()) {
+                    val childName = child.name ?: continue
+                    map[childName] = child
+                }
+                map
+            }
+
+        private fun sanitizeSafLeafName(name: String): String {
+            val cleaned = buildString(name.length) {
+                for (ch in name) {
+                    if (ch in FAT_RESERVED_CHARS || ch.code < 0x20) {
+                        append('_')
+                    } else {
+                        append(ch)
+                    }
+                }
+            }.trimEnd('.', ' ')
+            return cleaned.ifBlank { "item" }
+        }
+    }
+
+    private companion object {
+        const val WORK_TEMP_DIR_NAME = "archive_work"
+        const val DEFAULT_BINARY_MIME = "application/octet-stream"
+        const val FAT_RESERVED_CHARS = ":*?\"<>|"
     }
 }

@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,7 +76,9 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.aistudio.sevenzipmobile.domain.model.ArchivePreviewContent
 import com.aistudio.sevenzipmobile.ui.R
+import com.aistudio.sevenzipmobile.ui.common.AdaptiveLayoutMetrics
 import com.aistudio.sevenzipmobile.ui.common.formatByteSize
+import com.aistudio.sevenzipmobile.ui.common.rememberAdaptiveLayout
 import com.aistudio.sevenzipmobile.ui.components.ArchiveErrorCard
 import com.aistudio.sevenzipmobile.ui.detail.PreviewUiState
 import com.aistudio.sevenzipmobile.ui.theme.JetBrainsMonoFamily
@@ -135,156 +139,166 @@ fun ArchivePreviewDialog(
         }
         val readyContent = (previewState as? PreviewUiState.Ready)?.content
 
-        Scaffold(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("archive_preview_dialog"),
-            contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            topBar = {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onClose,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("preview_close_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.action_close),
-                            )
-                        }
-                    },
-                    title = {
-                        Column {
-                            Text(
-                                text = headerTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (readyContent != null) {
-                                Text(
-                                    text = "${formatByteSize(readyContent.totalBytes)} • ${readyContent.mimeType}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        if (readyContent is ArchivePreviewContent.Text) {
-                            IconButton(
-                                onClick = { wordWrap = !wordWrap },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("preview_wrap_toggle"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.WrapText,
-                                    contentDescription = stringResource(R.string.cd_toggle_word_wrap),
-                                    tint = if (wordWrap) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                )
-                            }
-                        }
-                        if (readyContent != null) {
-                            IconButton(
-                                onClick = { onExtractEntry(readyContent.entryPath) },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("preview_extract_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Unarchive,
-                                    contentDescription = stringResource(R.string.preview_extract_file),
-                                )
-                            }
-                            IconButton(
-                                onClick = { openInExternalApp(readyContent) },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("preview_open_external_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = stringResource(R.string.cd_open_external),
-                                )
-                            }
-                        }
-                    },
-                )
-            },
-        ) { innerPadding ->
-            BoxWithConstraints(
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val layout = rememberAdaptiveLayout(maxWidth = maxWidth, maxHeight = maxHeight)
+
+            Scaffold(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center,
-            ) {
-                when (previewState) {
-                    PreviewUiState.Hidden -> Unit
-
-                    is PreviewUiState.Loading -> {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier.padding(24.dp),
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.testTag("preview_loading_indicator"))
-                            Text(
-                                text = stringResource(R.string.preview_loading),
-                                style = MaterialTheme.typography.bodyLarge,
-                                textAlign = TextAlign.Center,
-                            )
-                            OutlinedButton(
+                    .testTag("archive_preview_dialog"),
+                contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                topBar = {
+                    TopAppBar(
+                        expandedHeight = layout.topBarHeight(hasSubtitle = readyContent != null),
+                        navigationIcon = {
+                            IconButton(
                                 onClick = onClose,
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .testTag("preview_cancel_button"),
+                                    .testTag("preview_close_button"),
                             ) {
-                                Text(stringResource(R.string.action_cancel))
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.action_close),
+                                )
+                            }
+                        },
+                        title = {
+                            Column {
+                                Text(
+                                    text = headerTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (readyContent != null) {
+                                    Text(
+                                        text = "${formatByteSize(readyContent.totalBytes)} • ${readyContent.mimeType}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        },
+                        actions = {
+                            if (readyContent is ArchivePreviewContent.Text) {
+                                IconButton(
+                                    onClick = { wordWrap = !wordWrap },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("preview_wrap_toggle"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.WrapText,
+                                        contentDescription = stringResource(R.string.cd_toggle_word_wrap),
+                                        tint = if (wordWrap) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                }
+                            }
+                            if (readyContent != null) {
+                                IconButton(
+                                    onClick = { onExtractEntry(readyContent.entryPath) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("preview_extract_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Unarchive,
+                                        contentDescription = stringResource(R.string.preview_extract_file),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { openInExternalApp(readyContent) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("preview_open_external_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                        contentDescription = stringResource(R.string.cd_open_external),
+                                    )
+                                }
+                            }
+                        },
+                    )
+                },
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when (previewState) {
+                        PreviewUiState.Hidden -> Unit
+
+                        is PreviewUiState.Loading -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(layout.horizontalPadding),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.testTag("preview_loading_indicator"))
+                                Text(
+                                    text = stringResource(R.string.preview_loading),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    textAlign = TextAlign.Center,
+                                )
+                                OutlinedButton(
+                                    onClick = onClose,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("preview_cancel_button"),
+                                ) {
+                                    Text(stringResource(R.string.action_cancel))
+                                }
                             }
                         }
-                    }
 
-                    is PreviewUiState.Failed -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            ArchiveErrorCard(
-                                error = previewState.error,
-                                onRetry = onRetry,
-                                modifier = Modifier.widthIn(max = 560.dp),
-                            )
+                        is PreviewUiState.Failed -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(layout.horizontalPadding),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                ArchiveErrorCard(
+                                    error = previewState.error,
+                                    onRetry = onRetry,
+                                    modifier = Modifier.widthIn(max = layout.dialogMaxWidth),
+                                )
+                            }
                         }
-                    }
 
-                    is PreviewUiState.Ready -> {
-                        when (val content = previewState.content) {
-                            is ArchivePreviewContent.Text -> TextPreviewPane(
-                                content = content,
-                                wordWrap = wordWrap,
-                                onOpenExternal = { openInExternalApp(content) },
-                                onExtractEntry = { onExtractEntry(content.entryPath) },
-                            )
-                            is ArchivePreviewContent.Image -> ImagePreviewPane(
-                                content = content,
-                            )
-                            is ArchivePreviewContent.ExternalOnly -> ExternalOnlyPreviewPane(
-                                content = content,
-                                onOpenExternal = { openInExternalApp(content) },
-                                onExtractEntry = { onExtractEntry(content.entryPath) },
-                            )
+                        is PreviewUiState.Ready -> {
+                            when (val content = previewState.content) {
+                                is ArchivePreviewContent.Text -> TextPreviewPane(
+                                    content = content,
+                                    wordWrap = wordWrap,
+                                    layout = layout,
+                                    onOpenExternal = { openInExternalApp(content) },
+                                    onExtractEntry = { onExtractEntry(content.entryPath) },
+                                )
+                                is ArchivePreviewContent.Image -> ImagePreviewPane(
+                                    content = content,
+                                )
+                                is ArchivePreviewContent.ExternalOnly -> ExternalOnlyPreviewPane(
+                                    content = content,
+                                    layout = layout,
+                                    onOpenExternal = { openInExternalApp(content) },
+                                    onExtractEntry = { onExtractEntry(content.entryPath) },
+                                )
+                            }
                         }
                     }
                 }
@@ -293,10 +307,12 @@ fun ArchivePreviewDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TextPreviewPane(
     content: ArchivePreviewContent.Text,
     wordWrap: Boolean,
+    layout: AdaptiveLayoutMetrics,
     onOpenExternal: () -> Unit,
     onExtractEntry: () -> Unit,
 ) {
@@ -309,7 +325,10 @@ private fun TextPreviewPane(
                     .testTag("preview_truncated_banner"),
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(
+                        horizontal = layout.horizontalPadding,
+                        vertical = if (layout.isShortViewport) 6.dp else 10.dp,
+                    ),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
@@ -321,7 +340,10 @@ private fun TextPreviewPane(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         TextButton(
                             onClick = onOpenExternal,
                             modifier = Modifier.minimumInteractiveComponentSize(),
@@ -370,7 +392,7 @@ private fun TextPreviewPane(
                     style = MaterialTheme.typography.bodyMedium,
                     softWrap = wordWrap,
                     modifier = scrollModifier
-                        .padding(16.dp)
+                        .padding(layout.horizontalPadding)
                         .testTag("preview_text_content"),
                 )
             }
@@ -457,77 +479,99 @@ private fun ImagePreviewPane(
 @Composable
 private fun ExternalOnlyPreviewPane(
     content: ArchivePreviewContent.ExternalOnly,
+    layout: AdaptiveLayoutMetrics,
     onOpenExternal: () -> Unit,
     onExtractEntry: () -> Unit,
 ) {
-    ElevatedCard(
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(24.dp)
-            .widthIn(max = 480.dp)
-            .testTag("preview_external_card"),
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(
+                horizontal = layout.horizontalPadding,
+                vertical = if (layout.isShortViewport) 12.dp else 24.dp,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
+        ElevatedCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .widthIn(max = 480.dp)
+                .testTag("preview_external_card"),
         ) {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.size(64.dp),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(if (layout.isNarrowWidth) 18.dp else 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.Description,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(32.dp),
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.size(64.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = content.fileName,
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${formatByteSize(content.totalBytes)} • ${content.mimeType}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = stringResource(R.string.preview_unsupported_inline),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = onOpenExternal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 46.dp)
+                        .minimumInteractiveComponentSize()
+                        .testTag("preview_external_cta"),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.preview_open_external),
+                        maxLines = layout.itemTitleMaxLines,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
-            Text(
-                text = content.fileName,
-                style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${formatByteSize(content.totalBytes)} • ${content.mimeType}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = stringResource(R.string.preview_unsupported_inline),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(4.dp))
-            Button(
-                onClick = onOpenExternal,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("preview_external_cta"),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.preview_open_external))
-            }
-            OutlinedButton(
-                onClick = onExtractEntry,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("preview_extract_cta"),
-            ) {
-                Icon(Icons.Filled.Unarchive, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.preview_extract_file))
+                OutlinedButton(
+                    onClick = onExtractEntry,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 46.dp)
+                        .minimumInteractiveComponentSize()
+                        .testTag("preview_extract_cta"),
+                ) {
+                    Icon(Icons.Filled.Unarchive, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.preview_extract_file),
+                        maxLines = layout.itemTitleMaxLines,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

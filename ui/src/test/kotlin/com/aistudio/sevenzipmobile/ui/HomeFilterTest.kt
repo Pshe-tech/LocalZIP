@@ -363,6 +363,87 @@ class HomeFilterTest {
         assertEquals(setOf("keep_only_this.txt"), scheduler.lastExtractedSelectedPaths)
     }
 
+    @Test
+    fun `ArchiveDetailViewModel extracts unencrypted entry from mixed ZIP without password prompt`() = runTest {
+        val entries = listOf(
+            ArchiveEntry("public.txt", "public.txt", false, 32L, 16L, 1_700_000_000_000L, isEncrypted = false),
+            ArchiveEntry("secret.txt", "secret.txt", false, 32L, 16L, 1_700_000_000_000L, isEncrypted = true),
+        )
+        val repo = FakeDetailRepository(entries = entries, expectedPassword = "secret")
+        val scheduler = ControllableScheduler()
+        val viewModel = ArchiveDetailViewModel(
+            listArchiveContentsUseCase = ListArchiveContentsUseCase(repo),
+            previewArchiveEntryUseCase = PreviewArchiveEntryUseCase(repo),
+            recentArchivesUseCase = RecentArchivesUseCase(repo),
+            scheduler = scheduler,
+            savedStateHandle = SavedStateHandle(
+                mapOf(
+                    "archiveUri" to "content://test/mixed.zip",
+                    "archiveName" to "mixed.zip",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        viewModel.enterSelectionMode("public.txt")
+        viewModel.onExtract("content://tree/out", selectedOnly = true, progressTitle = "Extract")
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.needsPassword)
+        assertEquals(setOf("public.txt"), scheduler.lastExtractedSelectedPaths)
+
+        viewModel.exitSelectionMode()
+        viewModel.enterSelectionMode("secret.txt")
+        viewModel.onExtract("content://tree/out", selectedOnly = true, progressTitle = "Extract")
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.needsPassword)
+    }
+
+    @Test
+    fun `HomeViewModel prompts for password on encrypted archive extract, rejects wrong password, and enqueues on valid password`() = runTest {
+        val encryptedMeta = ArchiveMetadata(
+            uriString = "content://test/encrypted_home.zip",
+            displayName = "encrypted_home.zip",
+            sizeBytes = 1024L,
+            format = ArchiveFormat.ZIP,
+            lastOpenedMillis = 1000L,
+        )
+        val repo = FakeRecentRepository(
+            initial = listOf(encryptedMeta),
+            encryptedPassword = "home-secret",
+        )
+        val scheduler = ControllableScheduler()
+        val viewModel = HomeViewModel(
+            recentArchivesUseCase = RecentArchivesUseCase(repo),
+            scheduler = scheduler,
+            savedStateHandle = SavedStateHandle(),
+        )
+        advanceUntilIdle()
+
+        viewModel.onPrepareExtract(encryptedMeta)
+        viewModel.onExtractDestinationPicked("content://tree/dest", "Extracting")
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.needsExtractPassword)
+        assertFalse(viewModel.uiState.value.extractPasswordError)
+        assertNull(scheduler.lastExtractedPassword)
+
+        viewModel.onSubmitExtractPassword("wrong-pass".toCharArray())
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.needsExtractPassword)
+        assertTrue(viewModel.uiState.value.extractPasswordError)
+        assertNull(scheduler.lastExtractedPassword)
+
+        viewModel.onSubmitExtractPassword("home-secret".toCharArray())
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.needsExtractPassword)
+        assertFalse(viewModel.uiState.value.extractPasswordError)
+        assertEquals("home-secret", scheduler.lastExtractedPassword)
+    }
+
     private class FakeDetailRepository(
         entries: List<ArchiveEntry>,
         private val expectedPassword: String,
@@ -452,6 +533,7 @@ class HomeFilterTest {
         var deleteCalls: Int = 0
         var addCalls: Int = 0
         var lastExtractedSelectedPaths: Set<String>? = null
+        var lastExtractedPassword: String? = null
         override fun enqueueCreateArchive(
             sources: List<SafSourceItem>,
             destinationUri: String,
@@ -467,6 +549,7 @@ class HomeFilterTest {
             password: CharArray?,
         ): String {
             lastExtractedSelectedPaths = selectedPaths
+            lastExtractedPassword = password?.let(::String)
             return "op-extract"
         }
         override fun enqueueAddEntries(
@@ -491,12 +574,26 @@ class HomeFilterTest {
         override fun cancelOperation(operationId: String) {}
     }
 
-    private class FakeRecentRepository(initial: List<ArchiveMetadata>) : ArchiveRepository {
+    private class FakeRecentRepository(
+        initial: List<ArchiveMetadata>,
+        private val encryptedPassword: String? = null,
+    ) : ArchiveRepository {
         private val recent = MutableStateFlow(initial)
         var lastDeleteBackingFiles: Boolean = false
         override fun observeRecentArchives(): Flow<List<ArchiveMetadata>> = recent
-        override suspend fun listContents(archiveUri: String, password: CharArray?): ArchiveResult<List<ArchiveEntry>> =
-            ArchiveResult.Success(emptyList())
+        override suspend fun listContents(archiveUri: String, password: CharArray?): ArchiveResult<List<ArchiveEntry>> {
+            if (encryptedPassword != null) {
+                if (password != null && password.isNotEmpty() && String(password) != encryptedPassword) {
+                    return ArchiveResult.Error(ArchiveError.InvalidPassword)
+                }
+                return ArchiveResult.Success(
+                    listOf(
+                        ArchiveEntry("doc.txt", "doc.txt", false, 120L, 80L, 1000L, isEncrypted = true),
+                    ),
+                )
+            }
+            return ArchiveResult.Success(emptyList())
+        }
         override suspend fun prepareEntryPreview(
             archiveUri: String,
             archiveName: String,

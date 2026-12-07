@@ -251,6 +251,9 @@ class ArchiveRepositoryImpl @Inject constructor(
         } catch (_: InterruptedOperationException) {
             runCatching { safGateway.deleteSafDocument(destinationUri) }
             send(OperationProgress.Cancelled)
+        } catch (c: CancellationException) {
+            runCatching { safGateway.deleteSafDocument(destinationUri) }
+            throw c
         } catch (t: Throwable) {
             send(OperationProgress.Failed(OperationType.CREATE, ArchiveExceptionHandler.handle(t)))
         } finally {
@@ -272,7 +275,7 @@ class ArchiveRepositoryImpl @Inject constructor(
         var tempArchive: File? = null
         try {
             val format = resolveFormat(archiveName, archiveUri)
-            val target = safGateway.createExtractionTarget(destinationTreeUri)
+            val target = safGateway.createExtractionTarget(destinationTreeUri, isCancelled)
             tempArchive = safGateway.copyUriToTempFile(
                 uriString = archiveUri,
                 suffix = ".${format.primaryExtension}",
@@ -292,6 +295,8 @@ class ArchiveRepositoryImpl @Inject constructor(
             send(OperationProgress.Succeeded(OperationType.EXTRACT, archiveName, extractedCount))
         } catch (_: InterruptedOperationException) {
             send(OperationProgress.Cancelled)
+        } catch (c: CancellationException) {
+            throw c
         } catch (t: Throwable) {
             send(OperationProgress.Failed(OperationType.EXTRACT, ArchiveExceptionHandler.handle(t)))
         } finally {
@@ -304,121 +309,99 @@ class ArchiveRepositoryImpl @Inject constructor(
         archiveName: String,
         sources: List<SafSourceItem>,
         password: CharArray?,
-    ): Flow<OperationProgress> = channelFlow {
-        val flowContext = currentCoroutineContext()
-        val isCancelled = { !flowContext.isActive }
-        val observer = channel.asProgressObserver(OperationType.ADD_ENTRIES)
-
-        var tempIn: File? = null
-        var tempOut: File? = null
-        try {
-            val format = resolveFormat(archiveName, archiveUri)
-            if (!format.canModifyEntries) {
-                throw ArchiveDomainException(
-                    ArchiveError.UnsupportedOperation("Adding files is not supported for ${format.displayName}"),
-                )
+    ): Flow<OperationProgress> = modifyArchiveFlow(
+        operationType = OperationType.ADD_ENTRIES,
+        archiveUri = archiveUri,
+        archiveName = archiveName,
+        unsupportedVerb = "Adding files",
+    ) { format, tempIn, isCancelled, observer ->
+        val expanded = safGateway.expandInputSources(sources, isCancelled)
+        when (format) {
+            ArchiveFormat.ZIP -> {
+                val added = zipEngine.addEntries(tempIn, expanded, password, isCancelled, observer)
+                zipEngine.verifyArchive(tempIn, password, isCancelled = isCancelled)
+                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
+                added
             }
-            val expanded = safGateway.expandInputSources(sources, isCancelled)
-            tempIn = safGateway.copyUriToTempFile(archiveUri, ".${format.primaryExtension}", isCancelled)
-            val count = when (format) {
-                ArchiveFormat.ZIP -> {
-                    val added = zipEngine.addEntries(tempIn, expanded, password, isCancelled, observer)
-                    zipEngine.verifyArchive(tempIn, password)
-                    safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
-                    added
+            ArchiveFormat.SEVEN_Z -> {
+                if (sevenZipEngine.isHeaderEncrypted(tempIn)) {
+                    throw ArchiveDomainException(
+                        ArchiveError.UnsupportedOperation(SevenZipArchiveEngine.HEADER_ENCRYPTED_READ_ONLY_REASON),
+                    )
                 }
-                ArchiveFormat.SEVEN_Z -> {
-                    if (sevenZipEngine.isHeaderEncrypted(tempIn)) {
-                        throw ArchiveDomainException(
-                            ArchiveError.UnsupportedOperation(SevenZipArchiveEngine.HEADER_ENCRYPTED_READ_ONLY_REASON),
-                        )
-                    }
-                    tempOut = safGateway.createWorkTempFile("add_", ".7z")
+                val tempOut = safGateway.createWorkTempFile("add_", ".7z")
+                try {
                     val added = sevenZipEngine.addEntries(tempIn, tempOut, expanded, password, isCancelled, observer)
-                    sevenZipEngine.verifyArchive(tempOut, password)
+                    sevenZipEngine.verifyArchive(tempOut, password, isCancelled)
                     safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
                     added
+                } finally {
+                    tempOut.delete()
                 }
-                ArchiveFormat.TAR -> {
-                    tempOut = safGateway.createWorkTempFile("add_", ".tar")
-                    val added = streamEngine.addTarEntries(tempIn, tempOut, expanded, isCancelled, observer)
-                    streamEngine.verifyTarArchive(tempOut)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
-                    added
-                }
-                else -> throw ArchiveDomainException(ArchiveError.UnsupportedOperation(format.displayName))
             }
-            refreshRecentMetadataSafely(archiveUri)
-            send(OperationProgress.Succeeded(OperationType.ADD_ENTRIES, archiveName, count))
-        } catch (_: InterruptedOperationException) {
-            send(OperationProgress.Cancelled)
-        } catch (t: Throwable) {
-            send(OperationProgress.Failed(OperationType.ADD_ENTRIES, ArchiveExceptionHandler.handle(t)))
-        } finally {
-            tempIn?.delete()
-            tempOut?.delete()
+            ArchiveFormat.TAR -> {
+                val tempOut = safGateway.createWorkTempFile("add_", ".tar")
+                try {
+                    val added = streamEngine.addTarEntries(tempIn, tempOut, expanded, isCancelled, observer)
+                    streamEngine.verifyTarArchive(tempOut, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    added
+                } finally {
+                    tempOut.delete()
+                }
+            }
+            else -> throw ArchiveDomainException(ArchiveError.UnsupportedOperation(format.displayName))
         }
-    }.flowOn(Dispatchers.IO)
+    }
 
     override fun deleteEntries(
         archiveUri: String,
         archiveName: String,
         entryPaths: Set<String>,
         password: CharArray?,
-    ): Flow<OperationProgress> = channelFlow {
-        val flowContext = currentCoroutineContext()
-        val isCancelled = { !flowContext.isActive }
-        val observer = channel.asProgressObserver(OperationType.DELETE_ENTRIES)
-
-        var tempIn: File? = null
-        var tempOut: File? = null
-        try {
-            val format = resolveFormat(archiveName, archiveUri)
-            if (!format.canModifyEntries) {
-                throw ArchiveDomainException(
-                    ArchiveError.UnsupportedOperation("Deleting entries is not supported for ${format.displayName}"),
-                )
+    ): Flow<OperationProgress> = modifyArchiveFlow(
+        operationType = OperationType.DELETE_ENTRIES,
+        archiveUri = archiveUri,
+        archiveName = archiveName,
+        unsupportedVerb = "Deleting entries",
+    ) { format, tempIn, isCancelled, observer ->
+        when (format) {
+            ArchiveFormat.ZIP -> {
+                val removed = zipEngine.deleteEntries(tempIn, entryPaths, password, isCancelled, observer)
+                zipEngine.verifyArchive(tempIn, password, isCancelled = isCancelled)
+                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
+                removed
             }
-            tempIn = safGateway.copyUriToTempFile(archiveUri, ".${format.primaryExtension}", isCancelled)
-            val count = when (format) {
-                ArchiveFormat.ZIP -> {
-                    val removed = zipEngine.deleteEntries(tempIn, entryPaths, password, isCancelled, observer)
-                    zipEngine.verifyArchive(tempIn, password)
-                    safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
-                    removed
+            ArchiveFormat.SEVEN_Z -> {
+                if (sevenZipEngine.isHeaderEncrypted(tempIn)) {
+                    throw ArchiveDomainException(
+                        ArchiveError.UnsupportedOperation(SevenZipArchiveEngine.HEADER_ENCRYPTED_READ_ONLY_REASON),
+                    )
                 }
-                ArchiveFormat.SEVEN_Z -> {
-                    if (sevenZipEngine.isHeaderEncrypted(tempIn)) {
-                        throw ArchiveDomainException(
-                            ArchiveError.UnsupportedOperation(SevenZipArchiveEngine.HEADER_ENCRYPTED_READ_ONLY_REASON),
-                        )
-                    }
-                    tempOut = safGateway.createWorkTempFile("del_", ".7z")
+                val tempOut = safGateway.createWorkTempFile("del_", ".7z")
+                try {
                     val removed = sevenZipEngine.deleteEntries(tempIn, tempOut, entryPaths, password, isCancelled, observer)
-                    sevenZipEngine.verifyArchive(tempOut, password)
+                    sevenZipEngine.verifyArchive(tempOut, password, isCancelled)
                     safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
                     removed
+                } finally {
+                    tempOut.delete()
                 }
-                ArchiveFormat.TAR -> {
-                    tempOut = safGateway.createWorkTempFile("del_", ".tar")
-                    val removed = streamEngine.deleteTarEntries(tempIn, tempOut, entryPaths, isCancelled, observer)
-                    streamEngine.verifyTarArchive(tempOut)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
-                    removed
-                }
-                else -> throw ArchiveDomainException(ArchiveError.UnsupportedOperation(format.displayName))
             }
-            refreshRecentMetadataSafely(archiveUri)
-            send(OperationProgress.Succeeded(OperationType.DELETE_ENTRIES, archiveName, count))
-        } catch (_: InterruptedOperationException) {
-            send(OperationProgress.Cancelled)
-        } catch (t: Throwable) {
-            send(OperationProgress.Failed(OperationType.DELETE_ENTRIES, ArchiveExceptionHandler.handle(t)))
-        } finally {
-            tempIn?.delete()
-            tempOut?.delete()
+            ArchiveFormat.TAR -> {
+                val tempOut = safGateway.createWorkTempFile("del_", ".tar")
+                try {
+                    val removed = streamEngine.deleteTarEntries(tempIn, tempOut, entryPaths, isCancelled, observer)
+                    streamEngine.verifyTarArchive(tempOut, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    removed
+                } finally {
+                    tempOut.delete()
+                }
+            }
+            else -> throw ArchiveDomainException(ArchiveError.UnsupportedOperation(format.displayName))
         }
-    }.flowOn(Dispatchers.IO)
+    }
 
     override fun observeRecentArchives(): Flow<List<ArchiveMetadata>> = recentState.asStateFlow()
 
@@ -513,6 +496,45 @@ class ArchiveRepositoryImpl @Inject constructor(
                 safGateway.resolveSafSources(uris, isTree)
             }
         }
+
+    private fun modifyArchiveFlow(
+        operationType: OperationType,
+        archiveUri: String,
+        archiveName: String,
+        unsupportedVerb: String,
+        block: suspend (
+            format: ArchiveFormat,
+            tempIn: File,
+            isCancelled: () -> Boolean,
+            observer: ProgressObserver,
+        ) -> Int,
+    ): Flow<OperationProgress> = channelFlow {
+        val flowContext = currentCoroutineContext()
+        val isCancelled = { !flowContext.isActive }
+        val observer = channel.asProgressObserver(operationType)
+
+        var tempIn: File? = null
+        try {
+            val format = resolveFormat(archiveName, archiveUri)
+            if (!format.canModifyEntries) {
+                throw ArchiveDomainException(
+                    ArchiveError.UnsupportedOperation("$unsupportedVerb is not supported for ${format.displayName}"),
+                )
+            }
+            tempIn = safGateway.copyUriToTempFile(archiveUri, ".${format.primaryExtension}", isCancelled)
+            val count = block(format, tempIn, isCancelled, observer)
+            refreshRecentMetadataSafely(archiveUri)
+            send(OperationProgress.Succeeded(operationType, archiveName, count))
+        } catch (_: InterruptedOperationException) {
+            send(OperationProgress.Cancelled)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            send(OperationProgress.Failed(operationType, ArchiveExceptionHandler.handle(t)))
+        } finally {
+            tempIn?.delete()
+        }
+    }.flowOn(Dispatchers.IO)
 
     private fun resolveFormat(archiveName: String, archiveUri: String): ArchiveFormat =
         ArchiveFormat.fromFileName(archiveName)

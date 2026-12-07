@@ -206,9 +206,55 @@ class ArchiveUseCasesTest {
         val unsupported = ArchiveExceptionHandler.handle(UnsupportedOperationException("Cannot write ISO"))
         assertTrue(unsupported is ArchiveError.UnsupportedOperation)
 
+        val safWriteIo = ArchiveExceptionHandler.handle(IOException("Failed to create SAF file: docs/a.txt"))
+        assertTrue(safWriteIo is ArchiveError.IoFailure)
+
+        val readOnlyFs = ArchiveExceptionHandler.handle(IOException("open failed: EROFS (Read-only file system)"))
+        assertTrue(readOnlyFs is ArchiveError.AccessDenied)
+
+        val missingJni = ArchiveExceptionHandler.handle(UnsatisfiedLinkError("dlopen failed: library not found"))
+        assertTrue(missingJni is ArchiveError.UnsupportedOperation)
+
+        val oomError = ArchiveExceptionHandler.handle(OutOfMemoryError("LZMA2 dictionary allocation failed"))
+        assertTrue(oomError is ArchiveError.UnsupportedOperation)
+
         assertThrows(CancellationException::class.java) {
             ArchiveExceptionHandler.handle(CancellationException("cancelled"))
         }
+    }
+
+    @Test
+    fun `ArchiveFormat detects magic headers and compound MIME extensions across OEMs`() {
+        assertEquals(ArchiveFormat.ZIP, ArchiveFormat.detectByHeader(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00)))
+        assertEquals(
+            ArchiveFormat.SEVEN_Z,
+            ArchiveFormat.detectByHeader(byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)),
+        )
+        assertEquals(ArchiveFormat.GZIP, ArchiveFormat.detectByHeader(byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00)))
+        assertEquals(ArchiveFormat.BZIP2, ArchiveFormat.detectByHeader(byteArrayOf(0x42, 0x5A, 0x68, 0x39)))
+        assertEquals(
+            ArchiveFormat.XZ,
+            ArchiveFormat.detectByHeader(byteArrayOf(0xFD.toByte(), 0x37, 0x7A, 0x58, 0x5A, 0x00)),
+        )
+        assertEquals(ArchiveFormat.LZ4, ArchiveFormat.detectByHeader(byteArrayOf(0x04, 0x22, 0x4D, 0x18)))
+        assertEquals(
+            ArchiveFormat.ZSTD,
+            ArchiveFormat.detectByHeader(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte())),
+        )
+        assertEquals(ArchiveFormat.CAB, ArchiveFormat.detectByHeader(byteArrayOf(0x4D, 0x53, 0x43, 0x46)))
+
+        val tarHeader = ByteArray(512).also { buf ->
+            "ustar".toByteArray(Charsets.US_ASCII).copyInto(buf, destinationOffset = 257)
+        }
+        assertEquals(ArchiveFormat.TAR, ArchiveFormat.detectByHeader(tarHeader))
+
+        val isoHeader = ByteArray(0x8006).also { buf ->
+            "CD001".toByteArray(Charsets.US_ASCII).copyInto(buf, destinationOffset = 0x8001)
+        }
+        assertEquals(ArchiveFormat.ISO, ArchiveFormat.detectByHeader(isoHeader))
+
+        assertEquals(ArchiveFormat.GZIP, ArchiveFormat.fromMimeType("application/x-tgz"))
+        assertEquals("tar.gz", ArchiveFormat.preferredExtensionForMimeType("application/x-tgz", ArchiveFormat.GZIP))
     }
 
     @Test

@@ -56,6 +56,7 @@ data class ArchiveDetailUiState(
     val isLoading: Boolean = true,
     val needsPassword: Boolean = false,
     val passwordError: Boolean = false,
+    val isVerifyingPassword: Boolean = false,
     val passwordPromptPurpose: PasswordPromptPurpose = PasswordPromptPurpose.OpenArchive,
     val isReadOnlyHeaderEncrypted: Boolean = false,
     val error: ArchiveError? = null,
@@ -134,11 +135,23 @@ class ArchiveDetailViewModel @Inject constructor(
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
+            if (_uiState.value.format == null) {
+                val metadata = recentArchivesUseCase.inspectAndTrack(uri).getOrNull()
+                if (metadata != null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            format = metadata.format,
+                            archiveName = state.archiveName.ifBlank { metadata.displayName },
+                        )
+                    }
+                }
+            }
             _uiState.update { state ->
                 state.copy(
                     isLoading = state.allEntries.isEmpty(),
                     error = null,
                     passwordError = false,
+                    isVerifyingPassword = false,
                 )
             }
             try {
@@ -161,6 +174,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         isLoading = false,
                                         needsPassword = true,
                                         passwordError = password != null && password.isNotEmpty(),
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                         isReadOnlyHeaderEncrypted = state.isReadOnlyHeaderEncrypted || isHeaderEncryptedSevenZ,
                                     )
@@ -175,12 +189,17 @@ class ArchiveDetailViewModel @Inject constructor(
                                         isLoading = false,
                                         needsPassword = true,
                                         passwordError = true,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                     )
                                 }
                             }
                             else -> _uiState.update {
-                                it.copy(isLoading = false, error = result.error)
+                                it.copy(
+                                    isLoading = false,
+                                    isVerifyingPassword = false,
+                                    error = result.error,
+                                )
                             }
                         }
                     }
@@ -218,7 +237,13 @@ class ArchiveDetailViewModel @Inject constructor(
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
-            _uiState.update { it.copy(passwordError = false, error = null) }
+            _uiState.update {
+                it.copy(
+                    passwordError = false,
+                    isVerifyingPassword = true,
+                    error = null,
+                )
+            }
             try {
                 when (val result = listArchiveContentsUseCase(uri, password)) {
                     is ArchiveResult.Success -> {
@@ -242,12 +267,22 @@ class ArchiveDetailViewModel @Inject constructor(
                         when (result.error) {
                             ArchiveError.PasswordRequired,
                             ArchiveError.InvalidPassword -> _uiState.update {
-                                it.copy(isLoading = false, needsPassword = true, passwordError = true)
+                                it.copy(
+                                    isLoading = false,
+                                    needsPassword = true,
+                                    passwordError = true,
+                                    isVerifyingPassword = false,
+                                )
                             }
                             else -> {
                                 pendingPasswordAction = null
                                 _uiState.update {
-                                    it.copy(isLoading = false, needsPassword = false, error = result.error)
+                                    it.copy(
+                                        isLoading = false,
+                                        needsPassword = false,
+                                        isVerifyingPassword = false,
+                                        error = result.error,
+                                    )
                                 }
                             }
                         }
@@ -275,6 +310,7 @@ class ArchiveDetailViewModel @Inject constructor(
                 isLoading = false,
                 needsPassword = false,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                 isReadOnlyHeaderEncrypted = state.isReadOnlyHeaderEncrypted || detectedHeaderEncrypted,
                 currentFolder = resolvedFolder,
@@ -390,7 +426,8 @@ class ArchiveDetailViewModel @Inject constructor(
     fun onExtract(destinationTreeUri: String, selectedOnly: Boolean, progressTitle: String) {
         val state = _uiState.value
         if (selectedOnly && state.selectedPaths.isEmpty()) return
-        if (requiresPasswordForArchiveAction()) {
+        val selection = if (selectedOnly) state.selectedPaths else null
+        if (requiresPasswordForSelection(selection)) {
             promptForPassword(
                 action = PendingPasswordAction.Extract(
                     destinationTreeUri = destinationTreeUri,
@@ -424,7 +461,7 @@ class ArchiveDetailViewModel @Inject constructor(
 
     fun onAddFilesToArchive(fileUris: List<String>, progressTitle: String) {
         if (fileUris.isEmpty() || !canModifyCurrentArchive()) return
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForArchiveMutation()) {
             promptForPassword(
                 action = PendingPasswordAction.AddFiles(
                     fileUris = fileUris,
@@ -486,7 +523,7 @@ class ArchiveDetailViewModel @Inject constructor(
     fun onDeleteSelectedEntries(progressTitle: String) {
         val state = _uiState.value
         if (state.selectedPaths.isEmpty() || !canModifyCurrentArchive()) return
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForArchiveMutation()) {
             promptForPassword(
                 action = PendingPasswordAction.DeleteEntries(progressTitle),
                 purpose = PasswordPromptPurpose.DeleteEntries(state.selectedPaths.size),
@@ -574,7 +611,7 @@ class ArchiveDetailViewModel @Inject constructor(
         destinationTreeUri: String,
         progressTitle: String,
     ) {
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForSelection(setOf(entryPath))) {
             onClosePreview()
             promptForPassword(
                 action = PendingPasswordAction.ExtractSingle(
@@ -619,6 +656,7 @@ class ArchiveDetailViewModel @Inject constructor(
                 previewState = if (hidePreview) PreviewUiState.Hidden else state.previewState,
                 needsPassword = true,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = purpose,
             )
         }
@@ -643,7 +681,12 @@ class ArchiveDetailViewModel @Inject constructor(
                 it.copy(previewState = PreviewUiState.Loading(entryPath = entryPath, fileName = fileName))
             }
         } else {
-            _uiState.update { it.copy(passwordError = false) }
+            _uiState.update {
+                it.copy(
+                    passwordError = false,
+                    isVerifyingPassword = true,
+                )
+            }
         }
 
         previewJob = viewModelScope.launch {
@@ -669,6 +712,7 @@ class ArchiveDetailViewModel @Inject constructor(
                             it.copy(
                                 needsPassword = false,
                                 passwordError = false,
+                                isVerifyingPassword = false,
                                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                 previewState = PreviewUiState.Ready(result.data),
                             )
@@ -683,6 +727,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         previewState = PreviewUiState.Hidden,
                                         needsPassword = true,
                                         passwordError = candidatePassword != null && candidatePassword.isNotEmpty(),
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.PreviewEntry(fileName),
                                     )
                                 }
@@ -694,6 +739,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         previewState = PreviewUiState.Hidden,
                                         needsPassword = true,
                                         passwordError = true,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.PreviewEntry(fileName),
                                     )
                                 }
@@ -704,6 +750,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                     it.copy(
                                         needsPassword = false,
                                         passwordError = false,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                         previewState = PreviewUiState.Failed(
                                             entryPath = entryPath,
@@ -729,8 +776,24 @@ class ArchiveDetailViewModel @Inject constructor(
         return state.format?.canModifyEntries == true && !state.isReadOnlyHeaderEncrypted
     }
 
-    private fun requiresPasswordForArchiveAction(): Boolean =
+    private fun requiresPasswordForArchiveMutation(): Boolean =
         activePassword == null && _uiState.value.allEntries.any { it.isEncrypted }
+
+    private fun requiresPasswordForSelection(selectedPaths: Set<String>?): Boolean {
+        if (activePassword != null) return false
+        val state = _uiState.value
+        if (state.format == ArchiveFormat.ZIP && selectedPaths != null) {
+            return state.allEntries.any { entry ->
+                !entry.isDirectory &&
+                    entry.isEncrypted &&
+                    selectedPaths.any { sel ->
+                        val cleanEntry = entry.path.trimEnd('/')
+                        cleanEntry == sel || cleanEntry.startsWith("$sel/")
+                    }
+            }
+        }
+        return state.allEntries.any { it.isEncrypted }
+    }
 
     private fun storeActivePassword(password: CharArray?) {
         if (password != null && password.isNotEmpty() && password !== activePassword) {
@@ -766,6 +829,7 @@ class ArchiveDetailViewModel @Inject constructor(
             it.copy(
                 needsPassword = false,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
             )
         }

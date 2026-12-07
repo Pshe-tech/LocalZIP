@@ -46,11 +46,12 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         fileName: String,
         password: CharArray?,
     ): List<ArchiveEntry> {
-        if (format == ArchiveFormat.TAR || ArchiveFormat.isCompoundTar(fileName)) {
+        if (shouldTreatAsTar(archiveFile, format, fileName)) {
             return openTarInputStream(archiveFile, format).use { tar ->
                 buildList {
                     var entry = tar.nextEntry
                     while (entry != null) {
+                        if (Thread.currentThread().isInterrupted) throw InterruptedOperationException()
                         if (!isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
                             val cleanPath = ZipSlipGuard.sanitizeEntryPath(entry.name)
                             add(
@@ -96,7 +97,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         isCancelled: () -> Boolean,
         observer: ProgressObserver,
     ): Int {
-        if (format == ArchiveFormat.TAR || ArchiveFormat.isCompoundTar(fileName)) {
+        if (shouldTreatAsTar(archiveFile, format, fileName)) {
             val totalCompressed = archiveFile.length().coerceAtLeast(1L)
             var extractedCount = 0
             openTarInputStream(archiveFile, format).use { tar ->
@@ -242,6 +243,51 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         ).deletedCount
     }
 
+    fun verifyTarArchive(
+        tarFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+    ) {
+        createTarInputStream(BufferedInputStream(tarFile.inputStream(), BUFFER_SIZE)).use { tarIn ->
+            var entry = tarIn.nextEntry
+            while (entry != null) {
+                if (isCancelled()) throw InterruptedOperationException()
+                if (!isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
+                    ZipSlipGuard.sanitizeEntryPath(entry.name)
+                }
+                if (!entry.isDirectory) {
+                    drainStreamWithCancellation(tarIn, isCancelled = isCancelled)
+                }
+                entry = tarIn.nextEntry
+            }
+        }
+    }
+
+    internal fun hasCompressedTarHeader(archiveFile: File, format: ArchiveFormat): Boolean {
+        if (format == ArchiveFormat.TAR || format !in supportedFormats) return false
+        return runCatching {
+            BufferedInputStream(archiveFile.inputStream(), 4096).use { rawIn ->
+                wrapDecompressor(rawIn, format).use { decompressed ->
+                    val probe = ByteArray(TAR_HEADER_PROBE_BYTES)
+                    var totalRead = 0
+                    while (totalRead < probe.size) {
+                        val read = decompressed.read(probe, totalRead, probe.size - totalRead)
+                        if (read <= 0) break
+                        totalRead += read
+                    }
+                    ArchiveFormat.hasTarUstarSignature(probe, totalRead)
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun shouldTreatAsTar(
+        archiveFile: File,
+        format: ArchiveFormat,
+        fileName: String,
+    ): Boolean = format == ArchiveFormat.TAR ||
+        ArchiveFormat.isCompoundTar(fileName) ||
+        hasCompressedTarHeader(archiveFile, format)
+
     private data class TarRewriteResult(
         val writtenCount: Int,
         val deletedCount: Int,
@@ -259,11 +305,8 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         var processed = 0L
         var writtenCount = 0
         var deletedCount = 0
-        TarArchiveInputStream(BufferedInputStream(sourceTar.inputStream(), BUFFER_SIZE)).use { tarIn ->
-            TarArchiveOutputStream(BufferedOutputStream(destTar.outputStream(), BUFFER_SIZE)).apply {
-                setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
-                setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
-            }.use { tarOut ->
+        createTarInputStream(BufferedInputStream(sourceTar.inputStream(), BUFFER_SIZE)).use { tarIn ->
+            createTarOutputStream(BufferedOutputStream(destTar.outputStream(), BUFFER_SIZE)).use { tarOut ->
                 var existing = tarIn.nextEntry
                 while (existing != null) {
                     if (isCancelled()) throw InterruptedOperationException()
@@ -313,24 +356,6 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         return TarRewriteResult(writtenCount = writtenCount, deletedCount = deletedCount)
     }
 
-    fun verifyTarArchive(tarFile: File) {
-        TarArchiveInputStream(BufferedInputStream(tarFile.inputStream(), BUFFER_SIZE)).use { tarIn ->
-            val buffer = ByteArray(16 * 1024)
-            var entry = tarIn.nextEntry
-            while (entry != null) {
-                if (!isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
-                    ZipSlipGuard.sanitizeEntryPath(entry.name)
-                }
-                if (!entry.isDirectory) {
-                    while (tarIn.read(buffer) != -1) {
-                        continue
-                    }
-                }
-                entry = tarIn.nextEntry
-            }
-        }
-    }
-
     private fun writeTar(
         outputStream: OutputStream,
         sources: List<ArchiveInputSource>,
@@ -341,10 +366,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         val totalEntries = sources.size
         var processed = 0L
         var completed = 0
-        TarArchiveOutputStream(BufferedOutputStream(outputStream, BUFFER_SIZE)).apply {
-            setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
-            setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
-        }.use { tarOut ->
+        createTarOutputStream(BufferedOutputStream(outputStream, BUFFER_SIZE)).use { tarOut ->
             for (source in sources) {
                 if (isCancelled()) throw InterruptedOperationException()
                 writeTarSource(tarOut, source, isCancelled) { delta, path ->
@@ -395,11 +417,21 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         tarOut.closeArchiveEntry()
     }
 
+    private fun createTarInputStream(input: InputStream): TarArchiveInputStream =
+        TarArchiveInputStream(input, Charsets.UTF_8.name())
+
+    private fun createTarOutputStream(output: OutputStream): TarArchiveOutputStream =
+        TarArchiveOutputStream(output, Charsets.UTF_8.name()).apply {
+            setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+            setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
+            setAddPaxHeadersForNonAsciiNames(true)
+        }
+
     private fun openTarInputStream(archiveFile: File, format: ArchiveFormat): TarArchiveInputStream {
         val raw = BufferedInputStream(archiveFile.inputStream(), BUFFER_SIZE)
         try {
             val inner = if (format == ArchiveFormat.TAR) raw else wrapDecompressor(raw, format)
-            return TarArchiveInputStream(inner)
+            return createTarInputStream(inner)
         } catch (t: Throwable) {
             runCatching { raw.close() }
             throw t
@@ -409,7 +441,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     private fun wrapDecompressor(input: InputStream, format: ArchiveFormat): InputStream = when (format) {
         ArchiveFormat.GZIP -> GzipCompressorInputStream(input, true)
         ArchiveFormat.BZIP2 -> BZip2CompressorInputStream(input, true)
-        ArchiveFormat.XZ -> XZCompressorInputStream(input, true)
+        ArchiveFormat.XZ -> XZCompressorInputStream(input, computeXzMemoryLimitKb(), true)
         ArchiveFormat.LZ4 -> FramedLZ4CompressorInputStream(input, true)
         ArchiveFormat.ZSTD -> ZstdCompressorInputStream(input)
         else -> input
@@ -418,10 +450,23 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     private fun wrapCompressor(output: OutputStream, format: ArchiveFormat): OutputStream = when (format) {
         ArchiveFormat.GZIP -> GzipCompressorOutputStream(output)
         ArchiveFormat.BZIP2 -> BZip2CompressorOutputStream(output)
-        ArchiveFormat.XZ -> XZCompressorOutputStream(output)
+        ArchiveFormat.XZ -> {
+            val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+            val preset = when {
+                maxHeapMb < 192L -> 3
+                maxHeapMb < 384L -> 4
+                else -> 5
+            }
+            XZCompressorOutputStream(output, preset)
+        }
         ArchiveFormat.LZ4 -> FramedLZ4CompressorOutputStream(output)
         ArchiveFormat.ZSTD -> ZstdCompressorOutputStream(output)
         else -> output
+    }
+
+    private fun computeXzMemoryLimitKb(): Int {
+        val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L).coerceAtLeast(65_536L)
+        return ((maxHeapKb * 3L) / 4L).coerceIn(65_536L, 262_144L).toInt()
     }
 
     private fun stripSingleStreamExtension(fileName: String, format: ArchiveFormat): String {
@@ -437,5 +482,6 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
 
     private companion object {
         const val BUFFER_SIZE = 64 * 1024
+        const val TAR_HEADER_PROBE_BYTES = 512
     }
 }

@@ -95,11 +95,31 @@ class PreviewCacheManager(
         val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
             .replace("\u0000", "")
             .trim()
-        return if (leaf.isBlank() || leaf == "." || leaf == "..") "preview.bin" else leaf
+        if (leaf.isBlank() || leaf == "." || leaf == "..") {
+            return "preview.bin"
+        }
+        if (leaf.toByteArray(Charsets.UTF_8).size <= MAX_FILENAME_UTF8_BYTES) {
+            return leaf
+        }
+        val dotIdx = leaf.lastIndexOf('.')
+        val ext = if (dotIdx > 0 && leaf.length - dotIdx <= 16) leaf.substring(dotIdx) else ""
+        val stem = if (ext.isNotEmpty()) leaf.substring(0, dotIdx) else leaf
+        val maxStemBytes = (MAX_FILENAME_UTF8_BYTES - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(32)
+        val builder = StringBuilder()
+        var usedBytes = 0
+        for (ch in stem) {
+            val charBytes = ch.toString().toByteArray(Charsets.UTF_8).size
+            if (usedBytes + charBytes > maxStemBytes) break
+            builder.append(ch)
+            usedBytes += charBytes
+        }
+        val truncatedStem = builder.toString().ifBlank { "preview" }
+        return "$truncatedStem$ext"
     }
 
     companion object {
         const val PREVIEW_DIR_NAME = "preview_cache"
         const val DEFAULT_MAX_CACHE_BYTES: Long = 100L * 1024L * 1024L
+        private const val MAX_FILENAME_UTF8_BYTES = 200
     }
 }

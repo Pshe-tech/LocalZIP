@@ -5,10 +5,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.DiscFull
@@ -63,7 +66,7 @@ fun ArchiveErrorMessageBlock(
     centered: Boolean = true,
 ) {
     val context = LocalContext.current
-    var detailsExpanded by rememberSaveable(error) { mutableStateOf(false) }
+    var detailsExpanded by rememberSaveable(error.toString()) { mutableStateOf(false) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -137,7 +140,7 @@ fun ArchiveErrorCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(24.dp),
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -161,12 +164,16 @@ fun ArchiveErrorCard(
                 Button(
                     onClick = onRetry,
                     modifier = Modifier
+                        .defaultMinSize(minHeight = 44.dp)
                         .minimumInteractiveComponentSize()
                         .testTag("error_retry_button"),
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text(retryLabel)
+                    Text(
+                        text = retryLabel,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
         }
@@ -191,7 +198,11 @@ fun ArchiveErrorDialog(
             )
         },
         title = { Text(stringResource(R.string.error_dialog_title)) },
-        text = { ArchiveErrorMessageBlock(error = error, centered = false) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                ArchiveErrorMessageBlock(error = error, centered = false)
+            }
+        },
         confirmButton = {
             Button(
                 onClick = onPrimaryAction,
