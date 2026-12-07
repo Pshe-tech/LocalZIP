@@ -5,6 +5,7 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
 import com.aistudio.sevenzipmobile.domain.security.ArchiveExceptionHandler
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import kotlinx.coroutines.CancellationException
 import org.apache.commons.compress.PasswordRequiredException
@@ -34,6 +35,7 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     ): List<ArchiveEntry> {
         val passwordProvided = password != null && password.isNotEmpty()
         val headerEncrypted = isHeaderEncrypted(archiveFile)
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
         return openSevenZ(archiveFile, password).use { sevenZ ->
             val mapped = mutableListOf<ArchiveEntry>()
             var verifiedEncrypted = false
@@ -45,12 +47,14 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                     continue
                 }
                 val cleanPath = ZipSlipGuard.sanitizeEntryPath(entry.name)
+                val safeSize = entry.size.coerceAtLeast(0L)
+                guard.onEntryStarted(cleanPath, if (entry.isDirectory) 0L else safeSize)
                 val encrypted = entry.isEncryptedEntry()
                 mapped += ArchiveEntry(
                     path = cleanPath,
                     name = cleanPath.substringAfterLast('/'),
                     isDirectory = entry.isDirectory,
-                    uncompressedSize = entry.size.coerceAtLeast(0L),
+                    uncompressedSize = safeSize,
                     compressedSize = -1L,
                     lastModifiedMillis = if (entry.hasLastModifiedDate) entry.lastModifiedDate.time else 0L,
                     isEncrypted = encrypted || headerEncrypted,
@@ -58,7 +62,11 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 )
                 if (passwordProvided && encrypted && !entry.isDirectory && !verifiedEncrypted) {
                     openVerifiedEntryStream(sevenZ, entry, passwordProvided = true).use { stream ->
-                        drainStreamWithCancellation(stream, bufferSize = 8192)
+                        drainStreamWithCancellation(
+                            input = stream,
+                            maxBytes = ArchiveExtractionGuard.MAX_PASSWORD_VERIFY_BYTES,
+                            bufferSize = 8192,
+                        )
                     }
                     verifiedEncrypted = true
                 }
@@ -90,6 +98,7 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
 
             var processedBytes = 0L
             var completed = 0
+            val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
             var entry = nextEntryChecked(sevenZ)
             while (entry != null) {
                 if (isCancelled()) throw InterruptedOperationException()
@@ -99,6 +108,7 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 }
                 val safePath = ZipSlipGuard.sanitizeEntryPath(entry.name)
                 if (matchesArchiveSelection(safePath, selectedPaths)) {
+                    guard.onEntryStarted(safePath, if (entry.isDirectory) 0L else entry.size.coerceAtLeast(0L))
                     if (entry.isDirectory) {
                         target.ensureDirectory(safePath)
                     } else {
@@ -109,6 +119,7 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                     output = outStream,
                                     isCancelled = isCancelled,
                                     onChunkCopied = { delta ->
+                                        guard.onBytesExtracted(delta)
                                         processedBytes += delta
                                         observer.onProgress(
                                             processedBytes,
@@ -303,7 +314,11 @@ class SevenZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                         } else {
                             if (!entry.isDirectory && entry.isEncryptedEntry() && !verifiedEncrypted) {
                                 openVerifiedEntryStream(inSevenZ, entry, passwordProvided).use { entryStream ->
-                                    drainStreamWithCancellation(entryStream, isCancelled = isCancelled)
+                                    drainStreamWithCancellation(
+                                        input = entryStream,
+                                        maxBytes = ArchiveExtractionGuard.MAX_PASSWORD_VERIFY_BYTES,
+                                        isCancelled = isCancelled,
+                                    )
                                 }
                                 verifiedEncrypted = true
                             }

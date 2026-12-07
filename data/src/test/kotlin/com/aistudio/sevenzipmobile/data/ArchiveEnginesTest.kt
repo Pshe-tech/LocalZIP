@@ -12,7 +12,11 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
 import com.aistudio.sevenzipmobile.domain.security.ArchiveExceptionHandler
+import com.aistudio.sevenzipmobile.domain.security.ArchiveQuotaExceededException
 import com.aistudio.sevenzipmobile.domain.security.PathTraversalException
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.archivers.tar.TarConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -932,6 +936,56 @@ class ArchiveEnginesTest {
         )
         assertEquals(1, extracted)
         assertEquals(sha256(cyrillicContent), sha256(File(outDir, "папка/файл_данных.txt").readBytes()))
+    }
+
+    @Test
+    fun `stream engine ignores tar symlinks and extracts directly from InputStream without temp file`() {
+        val tarBytesOut = ByteArrayOutputStream()
+        TarArchiveOutputStream(tarBytesOut, Charsets.UTF_8.name()).use { tarOut ->
+            val symlinkEntry = TarArchiveEntry("evil_link.txt", TarConstants.LF_SYMLINK).apply {
+                linkName = "/etc/passwd"
+            }
+            tarOut.putArchiveEntry(symlinkEntry)
+            tarOut.closeArchiveEntry()
+
+            val fifoEntry = TarArchiveEntry("evil_pipe", TarConstants.LF_FIFO)
+            tarOut.putArchiveEntry(fifoEntry)
+            tarOut.closeArchiveEntry()
+
+            val validPayload = "Safe streamed payload".toByteArray(Charsets.UTF_8)
+            val validEntry = TarArchiveEntry("safe/data.txt").apply {
+                size = validPayload.size.toLong()
+            }
+            tarOut.putArchiveEntry(validEntry)
+            tarOut.write(validPayload)
+            tarOut.closeArchiveEntry()
+            tarOut.finish()
+        }
+        val tarBytes = tarBytesOut.toByteArray()
+
+        val listed = streamEngine.listContentsFromStream(
+            openStream = { ByteArrayInputStream(tarBytes) },
+            compressedSizeBytes = tarBytes.size.toLong(),
+            format = ArchiveFormat.TAR,
+            fileName = "bundle.tar",
+        )
+        assertEquals(listOf("safe/data.txt"), listed.map { it.path })
+
+        val outDir = tempFolder.newFolder("tar_stream_safe_out")
+        val extracted = streamEngine.extractFromStream(
+            openStream = { ByteArrayInputStream(tarBytes) },
+            compressedSizeBytes = tarBytes.size.toLong(),
+            format = ArchiveFormat.TAR,
+            fileName = "bundle.tar",
+            target = FileExtractionTarget(outDir),
+            selectedPaths = null,
+            isCancelled = { false },
+            observer = noopObserver,
+        )
+        assertEquals(1, extracted)
+        assertFalse(File(outDir, "evil_link.txt").exists())
+        assertFalse(File(outDir, "evil_pipe").exists())
+        assertEquals("Safe streamed payload", File(outDir, "safe/data.txt").readText(Charsets.UTF_8))
     }
 
     private fun inputSource(path: String, bytes: ByteArray) = ArchiveInputSource(

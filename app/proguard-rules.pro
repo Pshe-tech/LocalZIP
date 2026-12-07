@@ -13,7 +13,9 @@
 -keep class org.tukaani.xz.** { *; }
 
 -keep class net.jpountz.** { *; }
+-keep class at.yawk.lz4.** { *; }
 -dontwarn net.jpountz.**
+-dontwarn at.yawk.lz4.**
 
 -keep class com.github.luben.zstd.** { *; }
 -keepclassmembers class com.github.luben.zstd.** {

@@ -85,6 +85,12 @@ object ArchiveExceptionHandler {
                 technicalDetail = formatDetail(throwable),
             )
         }
+        if (throwable is ArchiveQuotaExceededException) {
+            return ArchiveError.UnsupportedOperation(
+                reason = throwable.reason,
+                technicalDetail = throwable.technicalDetail,
+            )
+        }
         if (throwable is ArchiveDomainException) {
             return throwable.error
         }
@@ -95,6 +101,12 @@ object ArchiveExceptionHandler {
             return ArchiveError.PathTraversalDetected(
                 offendingPath = slip.offendingPath,
                 technicalDetail = formatDetail(throwable),
+            )
+        }
+        chain.filterIsInstance<ArchiveQuotaExceededException>().firstOrNull()?.let { quota ->
+            return ArchiveError.UnsupportedOperation(
+                reason = quota.reason,
+                technicalDetail = quota.technicalDetail,
             )
         }
         chain.filterIsInstance<ArchiveDomainException>().firstOrNull()?.let { domainEx ->

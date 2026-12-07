@@ -1,4 +1,4 @@
-package com.example
+package com.aistudio.sevenzipmobile
 
 import android.content.Context
 import androidx.compose.runtime.getValue
@@ -919,5 +919,33 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("password_prompt_input").performTextInput("x")
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Неверный пароль. Проверьте ввод и повторите попытку.").assertDoesNotExist()
+    }
+
+    @Test
+    fun `SafFileGateway blocks file URI access into private app directories while allowing external files`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gateway = com.aistudio.sevenzipmobile.data.saf.SafFileGateway(context)
+        val privateSecret = java.io.File(context.noBackupFilesDir, "secret.key").apply {
+            parentFile?.mkdirs()
+            writeText("top-secret-key")
+        }
+        val ex = org.junit.Assert.assertThrows(
+            com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException::class.java,
+        ) {
+            gateway.openInputStream(android.net.Uri.fromFile(privateSecret).toString()).close()
+        }
+        org.junit.Assert.assertTrue(ex.error is ArchiveError.AccessDenied)
+
+        val externalTemp = java.io.File.createTempFile("localzip_ext_", ".txt").apply {
+            writeText("allowed-content")
+        }
+        try {
+            val content = gateway.openInputStream(android.net.Uri.fromFile(externalTemp).toString())
+                .bufferedReader()
+                .readText()
+            assertEquals("allowed-content", content)
+        } finally {
+            externalTemp.delete()
+        }
     }
 }

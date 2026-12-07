@@ -82,19 +82,30 @@ class ArchiveWorker @AssistedInject constructor(
             }
 
             var finalResult: Result = Result.success()
+            var lastProgressEmitMs = 0L
+            var lastReportedEntry = ""
+            var lastCompletedEntries = -1
             flow.collect { progress ->
                 when (progress) {
                     is OperationProgress.Running -> {
-                        setProgress(
-                            Data.Builder()
-                                .putString(KEY_OPERATION_TYPE, progress.operationType.name)
-                                .putLong(KEY_PROCESSED_BYTES, progress.processedBytes)
-                                .putLong(KEY_TOTAL_BYTES, progress.totalBytes)
-                                .putString(KEY_CURRENT_ENTRY, progress.currentEntry.take(MAX_ENTRY_CHARS))
-                                .putInt(KEY_COMPLETED_ENTRIES, progress.completedEntries)
-                                .putInt(KEY_TOTAL_ENTRIES, progress.totalEntries)
-                                .build(),
-                        )
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val entryChanged = progress.currentEntry != lastReportedEntry ||
+                            progress.completedEntries != lastCompletedEntries
+                        if (entryChanged || now - lastProgressEmitMs >= PROGRESS_THROTTLE_MS) {
+                            lastProgressEmitMs = now
+                            lastReportedEntry = progress.currentEntry
+                            lastCompletedEntries = progress.completedEntries
+                            setProgress(
+                                Data.Builder()
+                                    .putString(KEY_OPERATION_TYPE, progress.operationType.name)
+                                    .putLong(KEY_PROCESSED_BYTES, progress.processedBytes)
+                                    .putLong(KEY_TOTAL_BYTES, progress.totalBytes)
+                                    .putString(KEY_CURRENT_ENTRY, progress.currentEntry.take(MAX_ENTRY_CHARS))
+                                    .putInt(KEY_COMPLETED_ENTRIES, progress.completedEntries)
+                                    .putInt(KEY_TOTAL_ENTRIES, progress.totalEntries)
+                                    .build(),
+                            )
+                        }
                     }
                     is OperationProgress.Succeeded -> {
                         finalResult = Result.success(
@@ -122,6 +133,9 @@ class ArchiveWorker @AssistedInject constructor(
             deletePayloadOnExit = true
             return finalResult
         } catch (c: CancellationException) {
+            if (isStopped) {
+                deletePayloadOnExit = true
+            }
             throw c
         } catch (t: Throwable) {
             deletePayloadOnExit = true
@@ -250,6 +264,7 @@ class ArchiveWorker @AssistedInject constructor(
 
         private const val MAX_ENTRY_CHARS = 512
         private const val MAX_DETAIL_CHARS = 1024
+        private const val PROGRESS_THROTTLE_MS = 80L
 
         fun encodeSources(sources: List<SafSourceItem>): String =
             encodeSourcesArray(sources).toString()

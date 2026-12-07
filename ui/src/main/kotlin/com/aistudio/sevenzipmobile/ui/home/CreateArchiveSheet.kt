@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -26,7 +27,6 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -418,7 +418,7 @@ private fun PickFilesButton(
             .minimumInteractiveComponentSize()
             .testTag("pick_files_for_archive_button"),
     ) {
-        Icon(Icons.Filled.NoteAdd, contentDescription = null)
+        Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null)
         Spacer(Modifier.width(8.dp))
         Text(
             text = stringResource(R.string.action_browse_files),

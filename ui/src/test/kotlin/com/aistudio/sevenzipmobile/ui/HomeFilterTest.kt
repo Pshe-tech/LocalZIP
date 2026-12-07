@@ -18,6 +18,7 @@ import com.aistudio.sevenzipmobile.domain.usecase.PreviewArchiveEntryUseCase
 import com.aistudio.sevenzipmobile.domain.usecase.RecentArchivesUseCase
 import com.aistudio.sevenzipmobile.ui.components.PasswordPromptPurpose
 import com.aistudio.sevenzipmobile.ui.detail.ArchiveDetailViewModel
+import com.aistudio.sevenzipmobile.ui.detail.ArchiveTreeBuilder
 import com.aistudio.sevenzipmobile.ui.detail.PreviewUiState
 import com.aistudio.sevenzipmobile.ui.home.HomeViewModel
 import com.aistudio.sevenzipmobile.ui.home.filterArchivesList
@@ -442,6 +443,30 @@ class HomeFilterTest {
         assertFalse(viewModel.uiState.value.needsExtractPassword)
         assertFalse(viewModel.uiState.value.extractPasswordError)
         assertEquals("home-secret", scheduler.lastExtractedPassword)
+    }
+
+    @Test
+    fun `ArchiveTreeBuilder projects nested folders, falls back from deleted folders, and filters large entry sets`() {
+        val entries = buildList {
+            add(ArchiveEntry("docs/specs/v1.md", "v1.md", false, 120L, 60L, 100L))
+            add(ArchiveEntry("docs/readme.txt", "readme.txt", false, 80L, 40L, 100L))
+            for (i in 1..1600) {
+                add(ArchiveEntry("logs/item_$i.log", "item_$i.log", false, 32L, 16L, 100L))
+            }
+        }
+        val rootNodes = ArchiveTreeBuilder.buildVisibleNodes(entries, currentFolder = "", query = "")
+        assertEquals(listOf("docs", "logs"), rootNodes.map { it.name })
+        assertTrue(rootNodes.all { it.isDirectory })
+
+        val docsNodes = ArchiveTreeBuilder.buildVisibleNodes(entries, currentFolder = "docs", query = "")
+        assertEquals(listOf("specs", "readme.txt"), docsNodes.map { it.name })
+
+        val validPaths = entries.mapTo(HashSet()) { it.path.trimEnd('/') }
+        assertEquals("docs", ArchiveTreeBuilder.resolveExistingFolder(validPaths, "docs/deleted/sub"))
+        assertEquals("", ArchiveTreeBuilder.resolveExistingFolder(validPaths, "missing/folder"))
+
+        val searchMatches = ArchiveTreeBuilder.buildVisibleNodes(entries, currentFolder = "docs", query = "item_1599")
+        assertEquals(listOf("logs/item_1599.log"), searchMatches.map { it.fullPath })
     }
 
     private class FakeDetailRepository(

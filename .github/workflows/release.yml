@@ -1,4 +1,4 @@
-name: Build Signed Release APK
+name: Build Signed Release Bundle and APK
 
 on:
   push:
@@ -6,20 +6,23 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    name: Test and Build Release APK
+    name: Test, Lint, and Build Release AAB & APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
           cache: gradle
 
       - name: Decode release keystore
@@ -31,20 +34,31 @@ jobs:
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+          chmod 600 "${{ github.workspace }}/my-upload-key.jks"
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run unit tests and assemble signed release APK
+      - name: Run unit tests, lint, and assemble signed release AAB & APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew test assembleRelease --no-daemon
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: ./gradlew test lintRelease bundleRelease assembleRelease --no-daemon
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/my-upload-key.jks"
 
       - name: Verify APK size <= 35 MB
         run: |
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          AAB_PATH="app/build/outputs/bundle/release/app-release.aab"
+          if [ ! -f "$AAB_PATH" ]; then
+            echo "ERROR: Release AAB was not produced!"
+            exit 1
+          fi
           SIZE_BYTES=$(stat -c%s "$APK_PATH")
           SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
           echo "Release APK size: ${SIZE_MB} MB (${SIZE_BYTES} bytes)"
@@ -53,13 +67,11 @@ jobs:
             exit 1
           fi
 
-      - name: Upload signed APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Play Store AAB and Release APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: 7zip-mobile-release
-          path: app/build/outputs/apk/release/app-release.apk
+          name: localzip-release-artifacts
+          path: |
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-
-      - name: Cleanup decoded keystore
-        if: always()
-        run: rm -f "${{ github.workspace }}/my-upload-key.jks"

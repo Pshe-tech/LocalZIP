@@ -14,6 +14,8 @@ import com.aistudio.sevenzipmobile.domain.model.SafSourceItem
 import com.aistudio.sevenzipmobile.domain.preview.PreviewContentClassifier
 import com.aistudio.sevenzipmobile.domain.repository.ArchiveRepository
 import com.aistudio.sevenzipmobile.domain.security.ArchiveExceptionHandler
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
+import com.aistudio.sevenzipmobile.domain.security.ArchiveQuotaExceededException
 import com.aistudio.sevenzipmobile.domain.security.PathTraversalException
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import com.aistudio.sevenzipmobile.domain.usecase.CreateArchiveUseCase
@@ -339,6 +341,39 @@ class ArchiveUseCasesTest {
         val denied = useCase.bulkDelete(setOf("content://3"), deleteBackingFiles = true)
         assertTrue(denied is ArchiveResult.Error)
         assertTrue(denied.errorOrNull() is ArchiveError.AccessDenied)
+    }
+
+    @Test
+    fun `ArchiveExtractionGuard blocks entry count, single entry, total volume, and expansion ratio bombs`() {
+        val entrySession = ArchiveExtractionGuard.ExtractionSession(maxEntries = 3)
+        entrySession.onEntryStarted("1.txt")
+        entrySession.onEntryStarted("2.txt")
+        entrySession.onEntryStarted("3.txt")
+        val entryEx = assertThrows(ArchiveQuotaExceededException::class.java) {
+            entrySession.onEntryStarted("4.txt")
+        }
+        assertTrue(ArchiveExceptionHandler.handle(entryEx) is ArchiveError.UnsupportedOperation)
+
+        val sizeSession = ArchiveExtractionGuard.ExtractionSession(maxSingleEntryBytes = 1024L)
+        assertThrows(ArchiveQuotaExceededException::class.java) {
+            sizeSession.onEntryStarted("declared_bomb.bin", declaredUncompressedSize = 2048L)
+        }
+        sizeSession.onEntryStarted("undeclared_bomb.bin", declaredUncompressedSize = -1L)
+        sizeSession.onBytesExtracted(1024L)
+        assertThrows(ArchiveQuotaExceededException::class.java) {
+            sizeSession.onBytesExtracted(1L)
+        }
+
+        val ratioSession = ArchiveExtractionGuard.ExtractionSession(
+            compressedArchiveBytes = 100L,
+            maxCompressionRatio = 10L,
+            ratioThresholdBytes = 500L,
+        )
+        ratioSession.onEntryStarted("small_compressible.txt")
+        ratioSession.onBytesExtracted(499L)
+        assertThrows(ArchiveQuotaExceededException::class.java) {
+            ratioSession.onBytesExtracted(600L)
+        }
     }
 
     private class FakeArchiveRepository : ArchiveRepository {

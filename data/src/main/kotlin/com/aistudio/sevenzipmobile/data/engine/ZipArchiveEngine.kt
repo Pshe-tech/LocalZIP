@@ -4,6 +4,7 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveEntry
 import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.exception.ZipException
@@ -37,6 +38,7 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     ): List<ArchiveEntry> {
         val nameResolution = inspectZipNames(archiveFile)
         val passwordProvided = password != null && password.isNotEmpty()
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
         return try {
             openZipFile(archiveFile, nameResolution.charset, password).use { zipFile ->
                 val headers = zipFile.fileHeaders
@@ -45,11 +47,13 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 }
                 headers.mapIndexedNotNull { index, header ->
                     val cleanPath = resolveEntryPathOrNull(index, header, nameResolution) ?: return@mapIndexedNotNull null
+                    val safeSize = header.uncompressedSize.coerceAtLeast(0L)
+                    guard.onEntryStarted(cleanPath, if (header.isDirectory) 0L else safeSize)
                     ArchiveEntry(
                         path = cleanPath,
                         name = cleanPath.substringAfterLast('/'),
                         isDirectory = header.isDirectory,
-                        uncompressedSize = header.uncompressedSize.coerceAtLeast(0L),
+                        uncompressedSize = safeSize,
                         compressedSize = header.compressedSize.coerceAtLeast(0L),
                         lastModifiedMillis = header.lastModifiedTimeEpoch,
                         isEncrypted = header.isEncrypted,
@@ -92,9 +96,11 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             val totalEntries = matchingHeaders.size
             var processedBytes = 0L
             var completed = 0
+            val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
 
             for ((header, sanitizedPath) in matchingHeaders) {
                 if (isCancelled()) throw InterruptedOperationException()
+                guard.onEntryStarted(sanitizedPath, if (header.isDirectory) 0L else header.uncompressedSize.coerceAtLeast(0L))
                 if (header.isDirectory) {
                     target.ensureDirectory(sanitizedPath)
                     completed++
@@ -110,6 +116,7 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                 output = outStream,
                                 isCancelled = isCancelled,
                                 onChunkCopied = { chunk ->
+                                    guard.onBytesExtracted(chunk)
                                     processedBytes += chunk
                                     observer.onProgress(
                                         processedBytes,

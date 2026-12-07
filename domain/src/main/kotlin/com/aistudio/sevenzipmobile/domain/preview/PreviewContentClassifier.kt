@@ -94,6 +94,11 @@ object PreviewContentClassifier {
             ?: "application/octet-stream"
     }
 
+    fun isBinaryOrImageExtension(fileName: String): Boolean {
+        val ext = extensionOf(fileName)
+        return ext in imageExtensions || ext in nonTextExtensions
+    }
+
     fun classify(fileName: String, file: File): PreviewKind {
         val ext = extensionOf(fileName)
         if (ext in imageExtensions) return PreviewKind.IMAGE

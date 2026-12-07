@@ -4,6 +4,7 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveEntry
 import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import me.zhanghai.android.libarchive.Archive
 import me.zhanghai.android.libarchive.ArchiveEntry as NativeArchiveEntry
@@ -26,6 +27,7 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
         password: CharArray?,
     ): List<ArchiveEntry> {
         ensureNonEmptyArchiveFile(archiveFile)
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
         return withReadArchive(archiveFile, format) { archive ->
             buildList {
                 var entryPtr = Archive.readNextHeader(archive)
@@ -33,6 +35,7 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
                     if (Thread.currentThread().isInterrupted) throw InterruptedOperationException()
                     val parsed = parseNativeHeader(entryPtr)
                     if (parsed != null) {
+                        guard.onEntryStarted(parsed.path, if (parsed.isDirectory) 0L else parsed.uncompressedSize)
                         add(parsed)
                     }
                     Archive.readDataSkip(archive)
@@ -61,6 +64,7 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
 
         var processedBytes = 0L
         var completed = 0
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
 
         withReadArchive(archiveFile, format) { archive ->
             val directBuffer = ByteBuffer.allocateDirect(BUFFER_SIZE)
@@ -70,6 +74,7 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 if (isCancelled()) throw InterruptedOperationException()
                 val parsed = parseNativeHeader(entryPtr)
                 if (parsed != null && matchesArchiveSelection(parsed.path, selectedPaths)) {
+                    guard.onEntryStarted(parsed.path, if (parsed.isDirectory) 0L else parsed.uncompressedSize)
                     if (parsed.isDirectory) {
                         target.ensureDirectory(parsed.path)
                     } else {
@@ -80,6 +85,7 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                 Archive.readData(archive, directBuffer)
                                 val bytesRead = directBuffer.position()
                                 if (bytesRead <= 0) break
+                                guard.onBytesExtracted(bytesRead.toLong())
                                 directBuffer.flip()
                                 directBuffer.get(transferArray, 0, bytesRead)
                                 out.write(transferArray, 0, bytesRead)
@@ -115,11 +121,21 @@ class LibarchiveEngine @Inject constructor() : ArchiveFormatEngine {
     }
 
     private fun parseNativeHeader(entryPtr: Long): ArchiveEntry? {
+        if (NativeArchiveEntry.hardlinkIsSet(entryPtr) || NativeArchiveEntry.symlinkUtf8(entryPtr) != null) {
+            return null
+        }
+        val fileType = NativeArchiveEntry.filetype(entryPtr)
+        if (NativeArchiveEntry.filetypeIsSet(entryPtr) &&
+            fileType != NativeArchiveEntry.AE_IFREG &&
+            fileType != NativeArchiveEntry.AE_IFDIR
+        ) {
+            return null
+        }
         val rawPath = NativeArchiveEntry.pathnameUtf8(entryPtr)
             ?: NativeArchiveEntry.pathname(entryPtr)?.toString(Charsets.UTF_8)
             ?: return null
         if (rawPath.isBlank()) return null
-        val isDir = NativeArchiveEntry.filetype(entryPtr) == NativeArchiveEntry.AE_IFDIR
+        val isDir = fileType == NativeArchiveEntry.AE_IFDIR
         if (isArchiveRootDirectoryEntry(rawPath, isDir)) return null
         val safePath = ZipSlipGuard.sanitizeEntryPath(rawPath)
         val size = if (NativeArchiveEntry.sizeIsSet(entryPtr)) {

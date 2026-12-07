@@ -29,6 +29,8 @@ import com.aistudio.sevenzipmobile.domain.preview.PreviewContentClassifier
 import com.aistudio.sevenzipmobile.domain.repository.ArchiveRepository
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
 import com.aistudio.sevenzipmobile.domain.security.ArchiveExceptionHandler
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
+import com.aistudio.sevenzipmobile.domain.security.ArchiveQuotaExceededException
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -65,6 +67,15 @@ class ArchiveRepositoryImpl @Inject constructor(
     private val recentMutex = Mutex()
     private val recentFile = File(context.filesDir, RECENT_ARCHIVES_FILE)
     private val recentState = MutableStateFlow(loadRecentFromDisk())
+    @Volatile
+    private var staleTempCleaned = false
+
+    private fun ensureStaleWorkTempCleaned() {
+        if (!staleTempCleaned) {
+            staleTempCleaned = true
+            safGateway.cleanupStaleWorkFiles()
+        }
+    }
 
     override suspend fun listContents(
         archiveUri: String,
@@ -73,19 +84,31 @@ class ArchiveRepositoryImpl @Inject constructor(
         val opContext = currentCoroutineContext()
         val isCancelled = { !opContext.isActive }
         ArchiveExceptionHandler.runCatchingResult {
+            ensureStaleWorkTempCleaned()
             try {
                 val metadata = safGateway.inspectArchiveMetadata(archiveUri)
                     ?: throw ArchiveDomainException(ArchiveError.UnsupportedFormat(archiveUri))
-                val tempFile = safGateway.copyUriToTempFile(
-                    uriString = archiveUri,
-                    suffix = ".${metadata.format.primaryExtension}",
-                    isCancelled = isCancelled,
-                )
-                try {
-                    val engine = selectEngine(metadata.format)
-                    engine.listContents(tempFile, metadata.format, metadata.displayName, password)
-                } finally {
-                    tempFile.delete()
+                if (streamEngine.supports(metadata.format)) {
+                    streamEngine.listContentsFromStream(
+                        openStream = { safGateway.openInputStream(archiveUri) },
+                        compressedSizeBytes = metadata.sizeBytes,
+                        lastModifiedMillis = metadata.lastOpenedMillis,
+                        format = metadata.format,
+                        fileName = metadata.displayName,
+                        isCancelled = isCancelled,
+                    )
+                } else {
+                    val tempFile = safGateway.copyUriToTempFile(
+                        uriString = archiveUri,
+                        suffix = ".${metadata.format.primaryExtension}",
+                        isCancelled = isCancelled,
+                    )
+                    try {
+                        val engine = selectEngine(metadata.format)
+                        engine.listContents(tempFile, metadata.format, metadata.displayName, password)
+                    } finally {
+                        tempFile.delete()
+                    }
                 }
             } catch (e: InterruptedOperationException) {
                 throw CancellationException(e.message).apply { initCause(e) }
@@ -103,31 +126,65 @@ class ArchiveRepositoryImpl @Inject constructor(
         val opContext = currentCoroutineContext()
         val isCancelled = { !opContext.isActive }
         ArchiveExceptionHandler.runCatchingResult {
+            ensureStaleWorkTempCleaned()
             try {
                 val safePath = ZipSlipGuard.sanitizeEntryPath(entryPath)
                 val entryFileName = safePath.substringAfterLast('/')
-                val format = resolveFormat(archiveName, archiveUri)
+                val metadata = safGateway.inspectArchiveMetadata(archiveUri)
+                val format = ArchiveFormat.fromFileName(archiveName)
+                    ?: metadata?.format
+                    ?: throw ArchiveDomainException(ArchiveError.UnsupportedFormat(archiveName.ifBlank { archiveUri }))
 
-                val tempArchive = safGateway.copyUriToTempFile(
-                    uriString = archiveUri,
-                    suffix = ".${format.primaryExtension}",
-                    isCancelled = isCancelled,
+                val isBinaryOrImage = PreviewContentClassifier.isBinaryOrImageExtension(entryFileName)
+                val maxExtractBytes = maxOf(
+                    maxTextBytes.coerceAtLeast(1L),
+                    ArchiveExtractionGuard.MAX_PREVIEW_BINARY_BYTES,
                 )
                 val slot = previewCacheManager.allocateSlot(entryFileName)
+                var tempArchive: File? = null
                 var keepSlot = false
                 try {
-                    val engine = selectEngine(format)
-                    val target = SingleEntryPreviewTarget(safePath, slot.file)
-                    val extractedCount = engine.extract(
-                        archiveFile = tempArchive,
-                        format = format,
-                        fileName = archiveName,
-                        target = target,
-                        selectedPaths = setOf(safePath),
-                        password = password,
-                        isCancelled = isCancelled,
-                        observer = ProgressObserver { _, _, _, _, _ -> },
+                    val target = SingleEntryPreviewTarget(
+                        expectedPath = safePath,
+                        destinationFile = slot.file,
+                        maxExtractBytes = maxExtractBytes,
+                        abortWhenLimitExceeded = isBinaryOrImage,
                     )
+                    val extractedCount = try {
+                        if (streamEngine.supports(format)) {
+                            streamEngine.extractFromStream(
+                                openStream = { safGateway.openInputStream(archiveUri) },
+                                compressedSizeBytes = metadata?.sizeBytes ?: 0L,
+                                format = format,
+                                fileName = archiveName,
+                                target = target,
+                                selectedPaths = setOf(safePath),
+                                isCancelled = isCancelled,
+                                observer = ProgressObserver { _, _, _, _, _ -> },
+                            )
+                        } else {
+                            val copied = safGateway.copyUriToTempFile(
+                                uriString = archiveUri,
+                                suffix = ".${format.primaryExtension}",
+                                isCancelled = isCancelled,
+                            )
+                            tempArchive = copied
+                            val engine = selectEngine(format)
+                            engine.extract(
+                                archiveFile = copied,
+                                format = format,
+                                fileName = archiveName,
+                                target = target,
+                                selectedPaths = setOf(safePath),
+                                password = password,
+                                isCancelled = isCancelled,
+                                observer = ProgressObserver { _, _, _, _, _ -> },
+                            )
+                        }
+                    } catch (_: PreviewEarlyTruncationException) {
+                        1
+                    }
+
                     if (extractedCount == 0 || !target.matchedFile || !slot.file.exists()) {
                         throw ArchiveDomainException(
                             ArchiveError.CorruptedArchive("Entry not found: $safePath"),
@@ -151,7 +208,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                                 contentUriString = contentUri,
                                 cacheToken = slot.cacheToken,
                                 text = readResult.text,
-                                isTruncated = readResult.isTruncated,
+                                isTruncated = readResult.isTruncated || target.truncatedAtQuota,
                                 displayedBytes = readResult.displayedBytes,
                             )
                         }
@@ -164,14 +221,21 @@ class ArchiveRepositoryImpl @Inject constructor(
                             cacheToken = slot.cacheToken,
                             cachedFilePath = slot.file.absolutePath,
                         )
-                        PreviewContentClassifier.PreviewKind.EXTERNAL_ONLY -> ArchivePreviewContent.ExternalOnly(
-                            entryPath = safePath,
-                            fileName = entryFileName,
-                            mimeType = mimeType,
-                            totalBytes = totalBytes,
-                            contentUriString = contentUri,
-                            cacheToken = slot.cacheToken,
-                        )
+                        PreviewContentClassifier.PreviewKind.EXTERNAL_ONLY -> {
+                            if (target.truncatedAtQuota) {
+                                throw ArchiveQuotaExceededException(
+                                    reason = "File exceeds 50 MB preview limit; extract the file to open it",
+                                )
+                            }
+                            ArchivePreviewContent.ExternalOnly(
+                                entryPath = safePath,
+                                fileName = entryFileName,
+                                mimeType = mimeType,
+                                totalBytes = totalBytes,
+                                contentUriString = contentUri,
+                                cacheToken = slot.cacheToken,
+                            )
+                        }
                     }
                     if (isCancelled()) {
                         throw InterruptedOperationException()
@@ -179,7 +243,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                     keepSlot = true
                     previewContent
                 } finally {
-                    tempArchive.delete()
+                    tempArchive?.delete()
                     if (!keepSlot) {
                         previewCacheManager.deleteSlot(slot.cacheToken)
                     }
@@ -213,18 +277,19 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempOut: File? = null
         try {
+            ensureStaleWorkTempCleaned()
             val expandedSources = safGateway.expandInputSources(sources, isCancelled)
             val createdCount = when (format) {
                 ArchiveFormat.ZIP -> {
                     tempOut = safGateway.createWorkTempFile("create_", ".zip")
                     val count = zipEngine.create(tempOut, expandedSources, password, isCancelled, observer)
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
                     count
                 }
                 ArchiveFormat.SEVEN_Z -> {
                     tempOut = safGateway.createWorkTempFile("create_", ".7z")
                     val count = sevenZipEngine.create(tempOut, expandedSources, password, isCancelled, observer)
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
                     count
                 }
                 ArchiveFormat.TAR,
@@ -237,7 +302,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                     val count = tempOut.outputStream().use { out ->
                         streamEngine.create(out, format, expandedSources, isCancelled, observer)
                     }
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
                     count
                 }
                 ArchiveFormat.ISO,
@@ -274,24 +339,42 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempArchive: File? = null
         try {
-            val format = resolveFormat(archiveName, archiveUri)
+            ensureStaleWorkTempCleaned()
+            val metadata = safGateway.inspectArchiveMetadata(archiveUri)
+            val format = ArchiveFormat.fromFileName(archiveName)
+                ?: metadata?.format
+                ?: throw ArchiveDomainException(ArchiveError.UnsupportedFormat(archiveName.ifBlank { archiveUri }))
             val target = safGateway.createExtractionTarget(destinationTreeUri, isCancelled)
-            tempArchive = safGateway.copyUriToTempFile(
-                uriString = archiveUri,
-                suffix = ".${format.primaryExtension}",
-                isCancelled = isCancelled,
-            )
-            val engine = selectEngine(format)
-            val extractedCount = engine.extract(
-                archiveFile = tempArchive,
-                format = format,
-                fileName = archiveName,
-                target = target,
-                selectedPaths = selectedPaths,
-                password = password,
-                isCancelled = isCancelled,
-                observer = observer,
-            )
+            val extractedCount = if (streamEngine.supports(format)) {
+                streamEngine.extractFromStream(
+                    openStream = { safGateway.openInputStream(archiveUri) },
+                    compressedSizeBytes = metadata?.sizeBytes ?: 0L,
+                    format = format,
+                    fileName = archiveName,
+                    target = target,
+                    selectedPaths = selectedPaths,
+                    isCancelled = isCancelled,
+                    observer = observer,
+                )
+            } else {
+                val copied = safGateway.copyUriToTempFile(
+                    uriString = archiveUri,
+                    suffix = ".${format.primaryExtension}",
+                    isCancelled = isCancelled,
+                )
+                tempArchive = copied
+                val engine = selectEngine(format)
+                engine.extract(
+                    archiveFile = copied,
+                    format = format,
+                    fileName = archiveName,
+                    target = target,
+                    selectedPaths = selectedPaths,
+                    password = password,
+                    isCancelled = isCancelled,
+                    observer = observer,
+                )
+            }
             send(OperationProgress.Succeeded(OperationType.EXTRACT, archiveName, extractedCount))
         } catch (_: InterruptedOperationException) {
             send(OperationProgress.Cancelled)
@@ -318,9 +401,9 @@ class ArchiveRepositoryImpl @Inject constructor(
         val expanded = safGateway.expandInputSources(sources, isCancelled)
         when (format) {
             ArchiveFormat.ZIP -> {
+                // ZipArchiveEngine.addEntries rebuilds & verifies the staged ZIP before atomic swap.
                 val added = zipEngine.addEntries(tempIn, expanded, password, isCancelled, observer)
-                zipEngine.verifyArchive(tempIn, password, isCancelled = isCancelled)
-                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
+                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                 added
             }
             ArchiveFormat.SEVEN_Z -> {
@@ -331,9 +414,9 @@ class ArchiveRepositoryImpl @Inject constructor(
                 }
                 val tempOut = safGateway.createWorkTempFile("add_", ".7z")
                 try {
+                    // SevenZipArchiveEngine.addEntries rewrites & verifies tempOut before atomic swap.
                     val added = sevenZipEngine.addEntries(tempIn, tempOut, expanded, password, isCancelled, observer)
-                    sevenZipEngine.verifyArchive(tempOut, password, isCancelled)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                     added
                 } finally {
                     tempOut.delete()
@@ -344,7 +427,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                 try {
                     val added = streamEngine.addTarEntries(tempIn, tempOut, expanded, isCancelled, observer)
                     streamEngine.verifyTarArchive(tempOut, isCancelled)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                     added
                 } finally {
                     tempOut.delete()
@@ -368,8 +451,7 @@ class ArchiveRepositoryImpl @Inject constructor(
         when (format) {
             ArchiveFormat.ZIP -> {
                 val removed = zipEngine.deleteEntries(tempIn, entryPaths, password, isCancelled, observer)
-                zipEngine.verifyArchive(tempIn, password, isCancelled = isCancelled)
-                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled)
+                safGateway.copyTempFileToUri(tempIn, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                 removed
             }
             ArchiveFormat.SEVEN_Z -> {
@@ -381,8 +463,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                 val tempOut = safGateway.createWorkTempFile("del_", ".7z")
                 try {
                     val removed = sevenZipEngine.deleteEntries(tempIn, tempOut, entryPaths, password, isCancelled, observer)
-                    sevenZipEngine.verifyArchive(tempOut, password, isCancelled)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                     removed
                 } finally {
                     tempOut.delete()
@@ -393,7 +474,7 @@ class ArchiveRepositoryImpl @Inject constructor(
                 try {
                     val removed = streamEngine.deleteTarEntries(tempIn, tempOut, entryPaths, isCancelled, observer)
                     streamEngine.verifyTarArchive(tempOut, isCancelled)
-                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled)
+                    safGateway.copyTempFileToUri(tempOut, archiveUri, isCancelled, allowCancelAfterTruncate = false)
                     removed
                 } finally {
                     tempOut.delete()
@@ -515,6 +596,7 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempIn: File? = null
         try {
+            ensureStaleWorkTempCleaned()
             val format = resolveFormat(archiveName, archiveUri)
             if (!format.canModifyEntries) {
                 throw ArchiveDomainException(
@@ -620,11 +702,17 @@ class ArchiveRepositoryImpl @Inject constructor(
         }
     }
 
+    private class PreviewEarlyTruncationException : RuntimeException()
+
     private class SingleEntryPreviewTarget(
         private val expectedPath: String,
         private val destinationFile: File,
+        private val maxExtractBytes: Long,
+        private val abortWhenLimitExceeded: Boolean,
     ) : ExtractionTarget {
         var matchedFile: Boolean = false
+            private set
+        var truncatedAtQuota: Boolean = false
             private set
 
         override fun ensureDirectory(relativePath: String) {
@@ -636,6 +724,29 @@ class ArchiveRepositoryImpl @Inject constructor(
             }
         }
 
+        override fun writeEntry(relativePath: String, writer: (OutputStream) -> Unit) {
+            val out = openOutputStream(relativePath)
+            if (out === NoOpOutputStream) {
+                writer(out)
+                return
+            }
+            val quotaStream = out as PreviewQuotaOutputStream
+            var commitOk = false
+            try {
+                writer(quotaStream)
+                quotaStream.commit()
+                commitOk = true
+            } catch (earlyStop: PreviewEarlyTruncationException) {
+                commitOk = true
+                throw earlyStop
+            } finally {
+                if (!commitOk) {
+                    quotaStream.abort()
+                }
+                runCatching { quotaStream.close() }
+            }
+        }
+
         override fun openOutputStream(relativePath: String): OutputStream {
             val safe = ZipSlipGuard.sanitizeEntryPath(relativePath)
             if (safe != expectedPath) {
@@ -644,9 +755,60 @@ class ArchiveRepositoryImpl @Inject constructor(
             matchedFile = true
             val parentDir = destinationFile.parentFile?.apply { mkdirs() }
             val tempFile = File.createTempFile(".preview_", ".tmp", parentDir)
-            return StagedOutputStream(tempFile) { staged ->
-                replaceFileAtomically(staged, destinationFile)
+            val staged = StagedOutputStream(tempFile) { stagedFile ->
+                replaceFileAtomically(stagedFile, destinationFile)
             }
+            return PreviewQuotaOutputStream(staged)
+        }
+
+        private inner class PreviewQuotaOutputStream(
+            private val staged: StagedOutputStream,
+        ) : OutputStream() {
+            private var written = 0L
+
+            override fun write(b: Int) {
+                write(byteArrayOf(b.toByte()), 0, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                val remaining = maxExtractBytes - written
+                if (remaining <= 0L) {
+                    handleQuotaExceeded()
+                }
+                if (len.toLong() <= remaining) {
+                    staged.write(b, off, len)
+                    written += len.toLong()
+                } else {
+                    val allowed = remaining.toInt()
+                    if (!abortWhenLimitExceeded && allowed > 0) {
+                        staged.write(b, off, allowed)
+                        written += allowed.toLong()
+                    }
+                    handleQuotaExceeded()
+                }
+            }
+
+            private fun handleQuotaExceeded(): Nothing {
+                if (abortWhenLimitExceeded) {
+                    staged.abort()
+                    throw ArchiveQuotaExceededException(
+                        reason = "File exceeds 50 MB preview limit; extract the file to open it",
+                    )
+                } else {
+                    truncatedAtQuota = true
+                    staged.commit()
+                    throw PreviewEarlyTruncationException()
+                }
+            }
+
+            fun commit() = staged.commit()
+
+            fun abort() = staged.abort()
+
+            override fun flush() = staged.flush()
+
+            override fun close() = staged.close()
         }
     }
 

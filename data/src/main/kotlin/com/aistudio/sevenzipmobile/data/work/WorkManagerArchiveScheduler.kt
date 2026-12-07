@@ -32,7 +32,8 @@ class WorkManagerArchiveScheduler @Inject constructor(
 ) : BackgroundArchiveScheduler {
 
     private val workManager = WorkManager.getInstance(context)
-    private val payloadDir = File(context.filesDir, ArchiveWorker.PAYLOAD_DIR_NAME)
+    private val payloadDir = File(context.noBackupFilesDir, ArchiveWorker.PAYLOAD_DIR_NAME)
+    private val payloadFilesByOperationId = ConcurrentHashMap<String, File>()
     private val immediateFailures = ConcurrentHashMap<String, OperationProgress.Failed>()
 
     override fun enqueueCreateArchive(
@@ -41,10 +42,10 @@ class WorkManagerArchiveScheduler @Inject constructor(
         destinationName: String,
         format: ArchiveFormat,
         password: CharArray?,
-    ): String = enqueueSafely(OperationType.CREATE) {
+    ): String = enqueueSafely(OperationType.CREATE) { payloads ->
         Data.Builder()
             .putString(ArchiveWorker.KEY_OPERATION_TYPE, OperationType.CREATE.name)
-            .attachSources(sources)
+            .attachSources(sources, payloads)
             .putString(ArchiveWorker.KEY_DEST_URI, destinationUri)
             .putString(ArchiveWorker.KEY_DEST_NAME, destinationName)
             .putString(ArchiveWorker.KEY_FORMAT, format.name)
@@ -58,13 +59,13 @@ class WorkManagerArchiveScheduler @Inject constructor(
         destinationTreeUri: String,
         selectedPaths: Set<String>?,
         password: CharArray?,
-    ): String = enqueueSafely(OperationType.EXTRACT) {
+    ): String = enqueueSafely(OperationType.EXTRACT) { payloads ->
         Data.Builder()
             .putString(ArchiveWorker.KEY_OPERATION_TYPE, OperationType.EXTRACT.name)
             .putString(ArchiveWorker.KEY_ARCHIVE_URI, archiveUri)
             .putString(ArchiveWorker.KEY_ARCHIVE_NAME, archiveName)
             .putString(ArchiveWorker.KEY_DEST_URI, destinationTreeUri)
-            .attachSelectedPaths(selectedPaths)
+            .attachSelectedPaths(selectedPaths, payloads)
             .attachEncryptedPassword(password)
             .build()
     }
@@ -74,12 +75,12 @@ class WorkManagerArchiveScheduler @Inject constructor(
         archiveName: String,
         sources: List<SafSourceItem>,
         password: CharArray?,
-    ): String = enqueueSafely(OperationType.ADD_ENTRIES) {
+    ): String = enqueueSafely(OperationType.ADD_ENTRIES) { payloads ->
         Data.Builder()
             .putString(ArchiveWorker.KEY_OPERATION_TYPE, OperationType.ADD_ENTRIES.name)
             .putString(ArchiveWorker.KEY_ARCHIVE_URI, archiveUri)
             .putString(ArchiveWorker.KEY_ARCHIVE_NAME, archiveName)
-            .attachSources(sources)
+            .attachSources(sources, payloads)
             .attachEncryptedPassword(password)
             .build()
     }
@@ -89,12 +90,12 @@ class WorkManagerArchiveScheduler @Inject constructor(
         archiveName: String,
         entryPaths: Set<String>,
         password: CharArray?,
-    ): String = enqueueSafely(OperationType.DELETE_ENTRIES) {
+    ): String = enqueueSafely(OperationType.DELETE_ENTRIES) { payloads ->
         Data.Builder()
             .putString(ArchiveWorker.KEY_OPERATION_TYPE, OperationType.DELETE_ENTRIES.name)
             .putString(ArchiveWorker.KEY_ARCHIVE_URI, archiveUri)
             .putString(ArchiveWorker.KEY_ARCHIVE_NAME, archiveName)
-            .attachSelectedPaths(entryPaths)
+            .attachSelectedPaths(entryPaths, payloads)
             .attachEncryptedPassword(password)
             .build()
     }
@@ -116,6 +117,11 @@ class WorkManagerArchiveScheduler @Inject constructor(
                 ?: OperationType.EXTRACT.name
             val opType = runCatching { OperationType.valueOf(opTypeName) }.getOrDefault(OperationType.EXTRACT)
 
+            if (info.state.isFinished) {
+                payloadFilesByOperationId.remove(operationId)?.let { file ->
+                    runCatching { file.delete() }
+                }
+            }
             when (info.state) {
                 WorkInfo.State.ENQUEUED,
                 WorkInfo.State.BLOCKED,
@@ -146,6 +152,9 @@ class WorkManagerArchiveScheduler @Inject constructor(
 
     override fun cancelOperation(operationId: String) {
         immediateFailures.remove(operationId)
+        payloadFilesByOperationId.remove(operationId)?.let { file ->
+            runCatching { file.delete() }
+        }
         runCatching {
             workManager.cancelWorkById(UUID.fromString(operationId))
         }
@@ -153,18 +162,22 @@ class WorkManagerArchiveScheduler @Inject constructor(
 
     private inline fun enqueueSafely(
         opType: OperationType,
-        buildData: () -> Data,
+        buildData: (MutableList<File>) -> Data,
     ): String {
         cleanupStalePayloads()
+        val createdPayloads = mutableListOf<File>()
         return try {
-            val data = buildData()
+            val data = buildData(createdPayloads)
             val request = OneTimeWorkRequestBuilder<ArchiveWorker>()
                 .setInputData(data)
                 .addTag("${ArchiveWorker.TAG_OP_TYPE_PREFIX}${opType.name}")
                 .build()
+            val opId = request.id.toString()
+            createdPayloads.firstOrNull()?.let { payloadFilesByOperationId[opId] = it }
             workManager.enqueue(request)
-            request.id.toString()
+            opId
         } catch (t: Throwable) {
+            createdPayloads.forEach { runCatching { it.delete() } }
             val syntheticId = UUID.randomUUID().toString()
             immediateFailures[syntheticId] = OperationProgress.Failed(
                 operationType = opType,
@@ -174,7 +187,10 @@ class WorkManagerArchiveScheduler @Inject constructor(
         }
     }
 
-    private fun Data.Builder.attachSources(sources: List<SafSourceItem>): Data.Builder {
+    private fun Data.Builder.attachSources(
+        sources: List<SafSourceItem>,
+        createdPayloads: MutableList<File>,
+    ): Data.Builder {
         val sourcesArray = ArchiveWorker.encodeSourcesArray(sources)
         val encoded = sourcesArray.toString()
         if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_INLINE_DATA_BYTES) {
@@ -183,12 +199,16 @@ class WorkManagerArchiveScheduler @Inject constructor(
             val payloadFile = writePayloadFile(
                 JSONObject().put(ArchiveWorker.PAYLOAD_KEY_SOURCES, sourcesArray),
             )
+            createdPayloads += payloadFile
             putString(ArchiveWorker.KEY_PAYLOAD_FILE, payloadFile.absolutePath)
         }
         return this
     }
 
-    private fun Data.Builder.attachSelectedPaths(selectedPaths: Set<String>?): Data.Builder {
+    private fun Data.Builder.attachSelectedPaths(
+        selectedPaths: Set<String>?,
+        createdPayloads: MutableList<File>,
+    ): Data.Builder {
         if (selectedPaths == null) return this
         val estimatedBytes = selectedPaths.sumOf { it.toByteArray(Charsets.UTF_8).size + 4 }
         if (estimatedBytes <= MAX_INLINE_DATA_BYTES) {
@@ -199,6 +219,7 @@ class WorkManagerArchiveScheduler @Inject constructor(
             val payloadFile = writePayloadFile(
                 JSONObject().put(ArchiveWorker.PAYLOAD_KEY_SELECTED_PATHS, pathsArray),
             )
+            createdPayloads += payloadFile
             putString(ArchiveWorker.KEY_PAYLOAD_FILE, payloadFile.absolutePath)
         }
         return this
@@ -207,10 +228,25 @@ class WorkManagerArchiveScheduler @Inject constructor(
     private fun writePayloadFile(payload: JSONObject): File {
         if (!payloadDir.exists()) {
             payloadDir.mkdirs()
+            restrictPermissions(payloadDir)
         }
         val file = File(payloadDir, "${UUID.randomUUID()}.json")
         file.writeText(payload.toString(), Charsets.UTF_8)
+        restrictPermissions(file)
         return file
+    }
+
+    private fun restrictPermissions(file: File) {
+        runCatching {
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(false, false)
+            file.setWritable(true, true)
+            if (file.isDirectory) {
+                file.setExecutable(false, false)
+                file.setExecutable(true, true)
+            }
+        }
     }
 
     private fun cleanupStalePayloads() {

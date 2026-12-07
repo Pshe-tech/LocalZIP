@@ -4,6 +4,7 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveEntry
 import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -45,21 +46,39 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         format: ArchiveFormat,
         fileName: String,
         password: CharArray?,
+    ): List<ArchiveEntry> = listContentsFromStream(
+        openStream = { archiveFile.inputStream() },
+        compressedSizeBytes = archiveFile.length(),
+        lastModifiedMillis = archiveFile.lastModified(),
+        format = format,
+        fileName = fileName,
+    )
+
+    fun listContentsFromStream(
+        openStream: () -> InputStream,
+        compressedSizeBytes: Long,
+        lastModifiedMillis: Long = 0L,
+        format: ArchiveFormat,
+        fileName: String,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
     ): List<ArchiveEntry> {
-        if (shouldTreatAsTar(archiveFile, format, fileName)) {
-            return openTarInputStream(archiveFile, format).use { tar ->
+        if (shouldTreatAsTarStream(openStream, format, fileName)) {
+            val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = compressedSizeBytes)
+            return openTarInputStream(openStream, format).use { tar ->
                 buildList {
                     var entry = tar.nextEntry
                     while (entry != null) {
-                        if (Thread.currentThread().isInterrupted) throw InterruptedOperationException()
-                        if (!isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
+                        if (isCancelled()) throw InterruptedOperationException()
+                        if (isSafeTarEntry(entry) && !isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
                             val cleanPath = ZipSlipGuard.sanitizeEntryPath(entry.name)
+                            val safeSize = entry.size.coerceAtLeast(0L)
+                            guard.onEntryStarted(cleanPath, if (entry.isDirectory) 0L else safeSize)
                             add(
                                 ArchiveEntry(
                                     path = cleanPath,
                                     name = cleanPath.substringAfterLast('/'),
                                     isDirectory = entry.isDirectory,
-                                    uncompressedSize = entry.size.coerceAtLeast(0L),
+                                    uncompressedSize = safeSize,
                                     compressedSize = -1L,
                                     lastModifiedMillis = entry.lastModifiedDate?.time ?: 0L,
                                     isEncrypted = false,
@@ -80,8 +99,8 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 name = cleanInner,
                 isDirectory = false,
                 uncompressedSize = -1L,
-                compressedSize = archiveFile.length(),
-                lastModifiedMillis = archiveFile.lastModified(),
+                compressedSize = compressedSizeBytes,
+                lastModifiedMillis = lastModifiedMillis,
                 isEncrypted = false,
             ),
         )
@@ -96,20 +115,42 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         password: CharArray?,
         isCancelled: () -> Boolean,
         observer: ProgressObserver,
+    ): Int = extractFromStream(
+        openStream = { archiveFile.inputStream() },
+        compressedSizeBytes = archiveFile.length(),
+        format = format,
+        fileName = fileName,
+        target = target,
+        selectedPaths = selectedPaths,
+        isCancelled = isCancelled,
+        observer = observer,
+    )
+
+    fun extractFromStream(
+        openStream: () -> InputStream,
+        compressedSizeBytes: Long,
+        format: ArchiveFormat,
+        fileName: String,
+        target: ExtractionTarget,
+        selectedPaths: Set<String>?,
+        isCancelled: () -> Boolean,
+        observer: ProgressObserver,
     ): Int {
-        if (shouldTreatAsTar(archiveFile, format, fileName)) {
-            val totalCompressed = archiveFile.length().coerceAtLeast(1L)
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = compressedSizeBytes)
+        if (shouldTreatAsTarStream(openStream, format, fileName)) {
+            val totalCompressed = compressedSizeBytes.coerceAtLeast(1L)
             var extractedCount = 0
-            openTarInputStream(archiveFile, format).use { tar ->
+            openTarInputStream(openStream, format).use { tar ->
                 var entry = tar.nextEntry
                 while (entry != null) {
                     if (isCancelled()) throw InterruptedOperationException()
-                    if (isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
+                    if (!isSafeTarEntry(entry) || isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
                         entry = tar.nextEntry
                         continue
                     }
                     val safePath = ZipSlipGuard.sanitizeEntryPath(entry.name)
                     if (matchesArchiveSelection(safePath, selectedPaths)) {
+                        guard.onEntryStarted(safePath, if (entry.isDirectory) 0L else entry.size.coerceAtLeast(0L))
                         if (entry.isDirectory) {
                             target.ensureDirectory(safePath)
                         } else {
@@ -118,7 +159,8 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                     input = tar,
                                     output = out,
                                     isCancelled = isCancelled,
-                                    onChunkCopied = {
+                                    onChunkCopied = { delta ->
+                                        guard.onBytesExtracted(delta)
                                         observer.onProgress(
                                             processedBytes = tar.bytesRead.coerceAtMost(totalCompressed),
                                             totalBytes = totalCompressed,
@@ -141,9 +183,10 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
 
         val innerName = ZipSlipGuard.sanitizeEntryPath(stripSingleStreamExtension(fileName, format))
         if (selectedPaths != null && innerName !in selectedPaths) return 0
-        val totalSize = archiveFile.length().coerceAtLeast(1L)
+        guard.onEntryStarted(innerName)
+        val totalSize = compressedSizeBytes.coerceAtLeast(1L)
         var processed = 0L
-        BufferedInputStream(archiveFile.inputStream(), BUFFER_SIZE).use { rawIn ->
+        BufferedInputStream(openStream(), BUFFER_SIZE).use { rawIn ->
             wrapDecompressor(rawIn, format).use { decompressed ->
                 target.writeEntry(innerName) { out ->
                     copyStreamWithProgress(
@@ -151,6 +194,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                         output = out,
                         isCancelled = isCancelled,
                         onChunkCopied = { chunk ->
+                            guard.onBytesExtracted(chunk)
                             processed += chunk
                             observer.onProgress(processed, totalSize, innerName, 0, 1)
                         },
@@ -251,10 +295,10 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             var entry = tarIn.nextEntry
             while (entry != null) {
                 if (isCancelled()) throw InterruptedOperationException()
-                if (!isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
+                if (isSafeTarEntry(entry) && !isArchiveRootDirectoryEntry(entry.name, entry.isDirectory)) {
                     ZipSlipGuard.sanitizeEntryPath(entry.name)
                 }
-                if (!entry.isDirectory) {
+                if (entry.isFile && !entry.isDirectory) {
                     drainStreamWithCancellation(tarIn, isCancelled = isCancelled)
                 }
                 entry = tarIn.nextEntry
@@ -262,10 +306,13 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         }
     }
 
-    internal fun hasCompressedTarHeader(archiveFile: File, format: ArchiveFormat): Boolean {
+    internal fun hasCompressedTarHeader(archiveFile: File, format: ArchiveFormat): Boolean =
+        hasCompressedTarHeader({ archiveFile.inputStream() }, format)
+
+    internal fun hasCompressedTarHeader(openStream: () -> InputStream, format: ArchiveFormat): Boolean {
         if (format == ArchiveFormat.TAR || format !in supportedFormats) return false
         return runCatching {
-            BufferedInputStream(archiveFile.inputStream(), 4096).use { rawIn ->
+            BufferedInputStream(openStream(), 4096).use { rawIn ->
                 wrapDecompressor(rawIn, format).use { decompressed ->
                     val probe = ByteArray(TAR_HEADER_PROBE_BYTES)
                     var totalRead = 0
@@ -280,13 +327,21 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         }.getOrDefault(false)
     }
 
-    private fun shouldTreatAsTar(
-        archiveFile: File,
+    private fun shouldTreatAsTarStream(
+        openStream: () -> InputStream,
         format: ArchiveFormat,
         fileName: String,
     ): Boolean = format == ArchiveFormat.TAR ||
         ArchiveFormat.isCompoundTar(fileName) ||
-        hasCompressedTarHeader(archiveFile, format)
+        hasCompressedTarHeader(openStream, format)
+
+    private fun isSafeTarEntry(entry: TarArchiveEntry): Boolean =
+        !entry.isSymbolicLink &&
+            !entry.isLink &&
+            !entry.isCharacterDevice &&
+            !entry.isBlockDevice &&
+            !entry.isFIFO &&
+            (entry.isDirectory || entry.isFile)
 
     private data class TarRewriteResult(
         val writtenCount: Int,
@@ -310,7 +365,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 var existing = tarIn.nextEntry
                 while (existing != null) {
                     if (isCancelled()) throw InterruptedOperationException()
-                    if (isArchiveRootDirectoryEntry(existing.name, existing.isDirectory)) {
+                    if (!isSafeTarEntry(existing) || isArchiveRootDirectoryEntry(existing.name, existing.isDirectory)) {
                         existing = tarIn.nextEntry
                         continue
                     }
@@ -427,8 +482,8 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             setAddPaxHeadersForNonAsciiNames(true)
         }
 
-    private fun openTarInputStream(archiveFile: File, format: ArchiveFormat): TarArchiveInputStream {
-        val raw = BufferedInputStream(archiveFile.inputStream(), BUFFER_SIZE)
+    private fun openTarInputStream(openStream: () -> InputStream, format: ArchiveFormat): TarArchiveInputStream {
+        val raw = BufferedInputStream(openStream(), BUFFER_SIZE)
         try {
             val inner = if (format == ArchiveFormat.TAR) raw else wrapDecompressor(raw, format)
             return createTarInputStream(inner)
@@ -441,7 +496,7 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     private fun wrapDecompressor(input: InputStream, format: ArchiveFormat): InputStream = when (format) {
         ArchiveFormat.GZIP -> GzipCompressorInputStream(input, true)
         ArchiveFormat.BZIP2 -> BZip2CompressorInputStream(input, true)
-        ArchiveFormat.XZ -> XZCompressorInputStream(input, computeXzMemoryLimitKb(), true)
+        ArchiveFormat.XZ -> XZCompressorInputStream(input, true, computeXzMemoryLimitKb())
         ArchiveFormat.LZ4 -> FramedLZ4CompressorInputStream(input, true)
         ArchiveFormat.ZSTD -> ZstdCompressorInputStream(input)
         else -> input

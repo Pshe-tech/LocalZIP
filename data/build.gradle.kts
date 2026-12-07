@@ -40,6 +40,12 @@ dependencies {
   implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
   implementation(libs.libarchive.android)
 
+  constraints {
+    implementation("org.apache.commons:commons-lang3:3.22.0") {
+      because("Fixes GHSA-j288-q9x7-2f5v in transitive commons-lang3")
+    }
+  }
+
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.turbine)

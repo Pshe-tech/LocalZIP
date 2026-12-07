@@ -37,6 +37,64 @@ class SafFileGateway @Inject constructor(
 ) {
     private val resolver = context.contentResolver
 
+    private val protectedAppDirs: List<File> by lazy {
+        buildList<File> {
+            context.applicationInfo?.dataDir?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+            add(context.dataDir)
+            add(context.filesDir)
+            add(context.noBackupFilesDir)
+            add(context.cacheDir)
+            add(context.codeCacheDir)
+            runCatching { context.createDeviceProtectedStorageContext()?.dataDir }
+                .getOrNull()
+                ?.let(::add)
+        }.mapNotNull { dir -> runCatching { dir.canonicalFile }.getOrNull() }.distinct()
+    }
+
+    /**
+     * Resolves a local `file://` URI and blocks confused-deputy access into the app's own
+     * private data directories (Keystore fallback keys, WorkManager payloads, private caches).
+     */
+    internal fun resolveSafeLocalFile(uri: Uri, errorContext: String): File {
+        val path = uri.path?.takeIf { it.isNotBlank() }
+            ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $errorContext"))
+        val canonical = try {
+            File(path).canonicalFile
+        } catch (e: IOException) {
+            throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot resolve file path: $errorContext"), e)
+        }
+        val blocked = protectedAppDirs.any { protectedDir ->
+            val prefix = if (protectedDir.path.endsWith(File.separator)) {
+                protectedDir.path
+            } else {
+                protectedDir.path + File.separator
+            }
+            canonical.path == protectedDir.path || canonical.path.startsWith(prefix)
+        }
+        if (blocked) {
+            throw ArchiveDomainException(
+                ArchiveError.AccessDenied("Access to internal application storage via file URI is blocked"),
+            )
+        }
+        return canonical
+    }
+
+    /**
+     * Removes stale temporary work files left behind after an OS process kill or crash.
+     */
+    fun cleanupStaleWorkFiles(maxAgeMs: Long = STALE_WORK_TEMP_MAX_AGE_MS) {
+        runCatching {
+            val dir = File(context.cacheDir, WORK_TEMP_DIR_NAME)
+            val files = dir.listFiles() ?: return
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            for (file in files) {
+                if (file.lastModified() < cutoff) {
+                    file.deleteRecursively()
+                }
+            }
+        }
+    }
+
     fun tryTakePersistablePermission(uriString: String, writeable: Boolean = false) {
         val uri = Uri.parse(uriString)
         if (uri.scheme == "file") return
@@ -56,8 +114,7 @@ class SafFileGateway @Inject constructor(
     fun deleteSafDocument(uriString: String): Boolean {
         val uri = Uri.parse(uriString)
         if (uri.scheme == "file") {
-            val path = uri.path ?: return false
-            val file = File(path)
+            val file = resolveSafeLocalFile(uri, uriString)
             return !file.exists() || file.delete()
         }
         val doc = DocumentFile.fromSingleUri(context, uri) ?: return false
@@ -123,7 +180,7 @@ class SafFileGateway @Inject constructor(
             val uri = Uri.parse(source.uriString)
             if (source.isDirectory) {
                 if (uri.scheme == "file") {
-                    val dirFile = uri.path?.let(::File)?.takeIf { it.isDirectory } ?: continue
+                    val dirFile = resolveSafeLocalFile(uri, source.uriString).takeIf { it.isDirectory } ?: continue
                     val rootName = deduplicateRootName(
                         rawName = dirFile.name.ifBlank { source.displayName },
                         isDirectory = true,
@@ -158,7 +215,7 @@ class SafFileGateway @Inject constructor(
                     usedNamesLower = usedRootNames,
                 )
                 val lastMod = if (uri.scheme == "file") {
-                    uri.path?.let(::File)?.lastModified() ?: System.currentTimeMillis()
+                    resolveSafeLocalFile(uri, source.uriString).lastModified()
                 } else {
                     DocumentFile.fromSingleUri(context, uri)?.lastModified() ?: System.currentTimeMillis()
                 }
@@ -180,9 +237,7 @@ class SafFileGateway @Inject constructor(
         val uri = Uri.parse(uriString)
         return try {
             if (uri.scheme == "file") {
-                val path = uri.path
-                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $uriString"))
-                File(path).inputStream()
+                resolveSafeLocalFile(uri, uriString).inputStream()
             } else {
                 resolver.openInputStream(uri)
                     ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open input stream: $uriString"))
@@ -224,18 +279,23 @@ class SafFileGateway @Inject constructor(
         }
     }
 
+    /**
+     * Commits a verified temporary archive file to a SAF or file destination URI.
+     * When [allowCancelAfterTruncate] is false (default for modifying an existing user archive),
+     * cancellation is checked before truncating the target URI, and once truncation starts the
+     * commit completes atomically to prevent corrupting or zeroing the user's archive.
+     */
     fun copyTempFileToUri(
         tempFile: File,
         destinationUriString: String,
         isCancelled: () -> Boolean = { false },
+        allowCancelAfterTruncate: Boolean = false,
     ) {
         if (isCancelled()) throw InterruptedOperationException()
         val uri = Uri.parse(destinationUriString)
         try {
             if (uri.scheme == "file") {
-                val path = uri.path
-                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $destinationUriString"))
-                val destFile = File(path)
+                val destFile = resolveSafeLocalFile(uri, destinationUriString)
                 val staged = File.createTempFile(".commit_", ".tmp", destFile.parentFile?.apply { mkdirs() })
                 try {
                     tempFile.inputStream().use { input ->
@@ -254,12 +314,17 @@ class SafFileGateway @Inject constructor(
                 }
                 return
             }
+            val commitCancellationCheck: () -> Boolean = if (allowCancelAfterTruncate) {
+                isCancelled
+            } else {
+                { false }
+            }
             tempFile.inputStream().use { input ->
                 openTruncatedOutputStream(uri, destinationUriString).use { output ->
                     copyStreamWithProgress(
                         input = input,
                         output = output,
-                        isCancelled = isCancelled,
+                        isCancelled = commitCancellationCheck,
                         onChunkCopied = {},
                     )
                 }
@@ -275,9 +340,8 @@ class SafFileGateway @Inject constructor(
     ): ExtractionTarget {
         val uri = Uri.parse(destinationTreeUri)
         if (uri.scheme == "file") {
-            val path = uri.path
-                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid destination directory"))
-            return com.aistudio.sevenzipmobile.data.engine.FileExtractionTarget(File(path))
+            val dir = resolveSafeLocalFile(uri, destinationTreeUri)
+            return com.aistudio.sevenzipmobile.data.engine.FileExtractionTarget(dir)
         }
         val rootDoc = DocumentFile.fromTreeUri(context, uri)
             ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid destination tree URI"))
@@ -395,9 +459,7 @@ class SafFileGateway @Inject constructor(
     private fun openTruncatedOutputStream(uri: Uri, errorContext: String): OutputStream {
         try {
             if (uri.scheme == "file") {
-                val path = uri.path
-                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Invalid file path: $errorContext"))
-                val file = File(path)
+                val file = resolveSafeLocalFile(uri, errorContext)
                 file.parentFile?.mkdirs()
                 return FileOutputStream(file, false)
             }
@@ -464,7 +526,7 @@ class SafFileGateway @Inject constructor(
             .filterIsInstance<ErrnoException>()
             .firstOrNull()
             ?: return throwable
-        val detail = "${errnoEx::class.java.simpleName}: ${errnoEx.message ?: errnoEx.functionName}"
+        val detail = "${errnoEx::class.java.simpleName}: ${errnoEx.message ?: "errno=${errnoEx.errno}"}"
         return when (errnoEx.errno) {
             OsConstants.ENOSPC,
             OsConstants.EDQUOT,
@@ -479,10 +541,8 @@ class SafFileGateway @Inject constructor(
 
     private fun queryNameAndSize(uri: Uri): Pair<String, Long> {
         if (uri.scheme == "file") {
-            val file = uri.path?.let(::File)
-            if (file != null) {
-                return file.name to file.length().coerceAtLeast(0L)
-            }
+            val file = resolveSafeLocalFile(uri, uri.toString())
+            return file.name to file.length().coerceAtLeast(0L)
         }
         var name = ""
         var size = 0L
@@ -652,5 +712,6 @@ class SafFileGateway @Inject constructor(
         const val WORK_TEMP_DIR_NAME = "archive_work"
         const val DEFAULT_BINARY_MIME = "application/octet-stream"
         const val FAT_RESERVED_CHARS = ":*?\"<>|"
+        const val STALE_WORK_TEMP_MAX_AGE_MS = 6L * 60L * 60L * 1000L
     }
 }

@@ -1,5 +1,6 @@
 package com.aistudio.sevenzipmobile.ui.detail
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,8 +31,10 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
+@Immutable
 data class DisplayArchiveNode(
     val fullPath: String,
     val name: String,
@@ -104,6 +107,7 @@ class ArchiveDetailViewModel @Inject constructor(
     private var pendingPasswordAction: PendingPasswordAction? = null
     private var loadJob: Job? = null
     private var previewJob: Job? = null
+    private var treeFilterJob: Job? = null
     private var activePreviewToken: String? = null
     private var previewHandedOffToExternal: Boolean = false
 
@@ -294,17 +298,36 @@ class ArchiveDetailViewModel @Inject constructor(
         }
     }
 
-    private fun applyLoadedEntries(entries: List<ArchiveEntry>, password: CharArray?) {
+    private suspend fun applyLoadedEntries(entries: List<ArchiveEntry>, password: CharArray?) {
         storeActivePassword(password)
+        treeFilterJob?.cancel()
         val detectedHeaderEncrypted = entries.any { it.isHeaderEncrypted }
-        val validPaths = entries.map { it.path.trimEnd('/') }.toSet()
-        _uiState.update { state ->
-            val resolvedFolder = resolveExistingFolder(validPaths, state.currentFolder)
-            if (resolvedFolder != state.currentFolder) {
-                savedStateHandle[KEY_CURRENT_FOLDER] = resolvedFolder
+        val currentSnapshot = _uiState.value
+        val (resolvedFolder, computedVisible) = if (entries.size > ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            withContext(Dispatchers.Default) {
+                val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+                val folder = ArchiveTreeBuilder.resolveExistingFolder(validPaths, currentSnapshot.currentFolder)
+                folder to ArchiveTreeBuilder.buildVisibleNodes(entries, folder, currentSnapshot.searchQuery)
             }
+        } else {
+            val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+            val folder = ArchiveTreeBuilder.resolveExistingFolder(validPaths, currentSnapshot.currentFolder)
+            folder to ArchiveTreeBuilder.buildVisibleNodes(entries, folder, currentSnapshot.searchQuery)
+        }
+        val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+        if (resolvedFolder != currentSnapshot.currentFolder) {
+            savedStateHandle[KEY_CURRENT_FOLDER] = resolvedFolder
+        }
+        _uiState.update { state ->
             val prunedSelected = state.selectedPaths.filterTo(LinkedHashSet()) { sel ->
                 sel in validPaths || validPaths.any { it.startsWith("$sel/") }
+            }
+            val visible = if (state.currentFolder == currentSnapshot.currentFolder &&
+                state.searchQuery == currentSnapshot.searchQuery
+            ) {
+                computedVisible
+            } else {
+                ArchiveTreeBuilder.buildVisibleNodes(entries, resolvedFolder, state.searchQuery)
             }
             state.copy(
                 isLoading = false,
@@ -317,33 +340,36 @@ class ArchiveDetailViewModel @Inject constructor(
                 selectedPaths = prunedSelected,
                 isSelectionMode = state.isSelectionMode && (prunedSelected.isNotEmpty() || entries.isNotEmpty()),
                 allEntries = entries,
-                visibleNodes = buildVisibleNodes(entries, resolvedFolder, state.searchQuery),
+                visibleNodes = visible,
             )
         }
-    }
-
-    private fun resolveExistingFolder(validPaths: Set<String>, currentFolder: String): String {
-        var candidate = currentFolder.trim('/')
-        while (candidate.isNotEmpty()) {
-            val prefix = "$candidate/"
-            if (candidate in validPaths || validPaths.any { it.startsWith(prefix) }) {
-                return candidate
-            }
-            candidate = if (candidate.contains('/')) candidate.substringBeforeLast('/') else ""
-        }
-        return ""
     }
 
     fun onEnterFolder(folderPath: String) {
         savedStateHandle[KEY_CURRENT_FOLDER] = folderPath
-        _uiState.update { state ->
-            state.copy(
-                currentFolder = folderPath,
-                isSelectionMode = false,
-                selectedPaths = emptySet(),
-                isBulkDeleteDialogVisible = false,
-                visibleNodes = buildVisibleNodes(state.allEntries, folderPath, state.searchQuery),
-            )
+        treeFilterJob?.cancel()
+        val snapshot = _uiState.value
+        if (snapshot.allEntries.size <= ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            val visible = ArchiveTreeBuilder.buildVisibleNodes(snapshot.allEntries, folderPath, snapshot.searchQuery)
+            _uiState.update { state ->
+                state.copy(
+                    currentFolder = folderPath,
+                    isSelectionMode = false,
+                    selectedPaths = emptySet(),
+                    isBulkDeleteDialogVisible = false,
+                    visibleNodes = visible,
+                )
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    currentFolder = folderPath,
+                    isSelectionMode = false,
+                    selectedPaths = emptySet(),
+                    isBulkDeleteDialogVisible = false,
+                )
+            }
+            scheduleAsyncTreeProjection(folderPath, snapshot.searchQuery)
         }
     }
 
@@ -357,11 +383,35 @@ class ArchiveDetailViewModel @Inject constructor(
 
     fun onSearchQueryChanged(query: String) {
         savedStateHandle[KEY_SEARCH_QUERY] = query
-        _uiState.update { state ->
-            state.copy(
-                searchQuery = query,
-                visibleNodes = buildVisibleNodes(state.allEntries, state.currentFolder, query),
-            )
+        treeFilterJob?.cancel()
+        val snapshot = _uiState.value
+        if (snapshot.allEntries.size <= ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            val visible = ArchiveTreeBuilder.buildVisibleNodes(snapshot.allEntries, snapshot.currentFolder, query)
+            _uiState.update { state ->
+                state.copy(
+                    searchQuery = query,
+                    visibleNodes = visible,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(searchQuery = query) }
+            scheduleAsyncTreeProjection(snapshot.currentFolder, query)
+        }
+    }
+
+    private fun scheduleAsyncTreeProjection(targetFolder: String, targetQuery: String) {
+        treeFilterJob = viewModelScope.launch {
+            val entries = _uiState.value.allEntries
+            val projected = withContext(Dispatchers.Default) {
+                ArchiveTreeBuilder.buildVisibleNodes(entries, targetFolder, targetQuery)
+            }
+            _uiState.update { state ->
+                if (state.currentFolder == targetFolder && state.searchQuery == targetQuery) {
+                    state.copy(visibleNodes = projected)
+                } else {
+                    state
+                }
+            }
         }
     }
 
@@ -838,82 +888,12 @@ class ArchiveDetailViewModel @Inject constructor(
     override fun onCleared() {
         loadJob?.cancel()
         previewJob?.cancel()
+        treeFilterJob?.cancel()
         releaseActivePreviewIfUnused()
         activePassword?.fill('\u0000')
         activePassword = null
         pendingPasswordAction = null
         super.onCleared()
-    }
-
-    private fun buildVisibleNodes(
-        entries: List<ArchiveEntry>,
-        currentFolder: String,
-        query: String,
-    ): List<DisplayArchiveNode> {
-        val trimmedQuery = query.trim().lowercase()
-        if (trimmedQuery.isNotEmpty()) {
-            val deduplicated = LinkedHashMap<String, DisplayArchiveNode>()
-            for (entry in entries) {
-                val normalizedPath = entry.path.trimEnd('/')
-                if (normalizedPath.isEmpty()) continue
-                if (normalizedPath.lowercase().contains(trimmedQuery)) {
-                    deduplicated[normalizedPath] = DisplayArchiveNode(
-                        fullPath = normalizedPath,
-                        name = normalizedPath,
-                        isDirectory = entry.isDirectory,
-                        uncompressedSize = entry.uncompressedSize,
-                        compressedSize = entry.compressedSize,
-                        lastModifiedMillis = entry.lastModifiedMillis,
-                        isEncrypted = entry.isEncrypted,
-                    )
-                }
-            }
-            return deduplicated.values.sortedWith(
-                compareBy<DisplayArchiveNode> { !it.isDirectory }
-                    .thenBy { it.name.substringAfterLast('/').lowercase() },
-            )
-        }
-
-        val prefix = if (currentFolder.isEmpty()) "" else "$currentFolder/"
-        val nodes = LinkedHashMap<String, DisplayArchiveNode>()
-
-        for (entry in entries) {
-            val path = entry.path.trimEnd('/')
-            if (prefix.isNotEmpty() && !path.startsWith(prefix)) continue
-            val remainder = if (prefix.isEmpty()) path else path.removePrefix(prefix)
-            if (remainder.isEmpty()) continue
-
-            val slashIdx = remainder.indexOf('/')
-            if (slashIdx >= 0) {
-                val childFolderName = remainder.substring(0, slashIdx)
-                val childFolderPath = if (prefix.isEmpty()) childFolderName else "$prefix$childFolderName"
-                if (childFolderPath !in nodes) {
-                    nodes[childFolderPath] = DisplayArchiveNode(
-                        fullPath = childFolderPath,
-                        name = childFolderName,
-                        isDirectory = true,
-                        uncompressedSize = 0L,
-                        compressedSize = 0L,
-                        lastModifiedMillis = entry.lastModifiedMillis,
-                        isEncrypted = entry.isEncrypted,
-                    )
-                }
-            } else {
-                nodes[path] = DisplayArchiveNode(
-                    fullPath = path,
-                    name = remainder,
-                    isDirectory = entry.isDirectory,
-                    uncompressedSize = entry.uncompressedSize,
-                    compressedSize = entry.compressedSize,
-                    lastModifiedMillis = entry.lastModifiedMillis,
-                    isEncrypted = entry.isEncrypted,
-                )
-            }
-        }
-
-        return nodes.values.sortedWith(
-            compareBy<DisplayArchiveNode> { !it.isDirectory }.thenBy { it.name.lowercase() },
-        )
     }
 
     private companion object {
