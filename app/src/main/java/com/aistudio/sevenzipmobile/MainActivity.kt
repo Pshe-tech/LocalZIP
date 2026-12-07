@@ -1,5 +1,6 @@
-package com.example
+package com.aistudio.sevenzipmobile
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -96,11 +97,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractArchiveUri(intent: Intent?): String? {
-        if (intent == null) return null
-        if (intent.action == Intent.ACTION_VIEW) {
-            return intent.data?.toString()
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        val uri = intent.data
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            ?: return null
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
+        val authority = uri.authority?.substringAfterLast('@')
+        if (authority.isNullOrBlank()) return null
+        if (authority.equals("$packageName.fileprovider", ignoreCase = true) &&
+            (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0
+        ) {
+            return null
         }
-        return null
+        return uri.toString()
     }
 
     private companion object {

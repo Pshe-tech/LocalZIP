@@ -1,4 +1,4 @@
-package com.example
+package com.aistudio.sevenzipmobile
 
 import android.app.Application
 import androidx.hilt.work.HiltWorkerFactory

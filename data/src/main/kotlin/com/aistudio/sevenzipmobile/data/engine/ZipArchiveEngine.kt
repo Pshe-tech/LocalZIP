@@ -4,6 +4,7 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveEntry
 import com.aistudio.sevenzipmobile.domain.model.ArchiveError
 import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
+import com.aistudio.sevenzipmobile.domain.security.ArchiveExtractionGuard
 import com.aistudio.sevenzipmobile.domain.security.ZipSlipGuard
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.exception.ZipException
@@ -15,6 +16,8 @@ import net.lingala.zip4j.model.enums.CompressionMethod
 import net.lingala.zip4j.model.enums.EncryptionMethod
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -34,24 +37,31 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         password: CharArray?,
     ): List<ArchiveEntry> {
         val nameResolution = inspectZipNames(archiveFile)
-        return openZipFile(archiveFile, nameResolution.charset, password).use { zipFile ->
-            val headers = zipFile.fileHeaders
-            if (password != null && password.isNotEmpty()) {
-                verifyPasswordAgainstEncryptedHeader(zipFile, headers)
+        val passwordProvided = password != null && password.isNotEmpty()
+        val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
+        return try {
+            openZipFile(archiveFile, nameResolution.charset, password).use { zipFile ->
+                val headers = zipFile.fileHeaders
+                if (passwordProvided) {
+                    verifyPasswordAgainstEncryptedHeader(zipFile, headers)
+                }
+                headers.mapIndexedNotNull { index, header ->
+                    val cleanPath = resolveEntryPathOrNull(index, header, nameResolution) ?: return@mapIndexedNotNull null
+                    val safeSize = header.uncompressedSize.coerceAtLeast(0L)
+                    guard.onEntryStarted(cleanPath, if (header.isDirectory) 0L else safeSize)
+                    ArchiveEntry(
+                        path = cleanPath,
+                        name = cleanPath.substringAfterLast('/'),
+                        isDirectory = header.isDirectory,
+                        uncompressedSize = safeSize,
+                        compressedSize = header.compressedSize.coerceAtLeast(0L),
+                        lastModifiedMillis = header.lastModifiedTimeEpoch,
+                        isEncrypted = header.isEncrypted,
+                    )
+                }
             }
-            headers.mapIndexedNotNull { index, header ->
-                val cleanPath = resolveEntryPathOrNull(index, header, nameResolution) ?: return@mapIndexedNotNull null
-                val entryName = cleanPath.substringAfterLast('/')
-                ArchiveEntry(
-                    path = cleanPath,
-                    name = entryName,
-                    isDirectory = header.isDirectory,
-                    uncompressedSize = header.uncompressedSize.coerceAtLeast(0L),
-                    compressedSize = header.compressedSize.coerceAtLeast(0L),
-                    lastModifiedMillis = header.lastModifiedTimeEpoch,
-                    isEncrypted = header.isEncrypted,
-                )
-            }
+        } catch (e: ZipException) {
+            throw mapZipException(e, isEncryptedEntry = false, passwordProvided = passwordProvided)
         }
     }
 
@@ -66,14 +76,19 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         observer: ProgressObserver,
     ): Int {
         val nameResolution = inspectZipNames(archiveFile)
+        val passwordProvided = password != null && password.isNotEmpty()
         return openZipFile(archiveFile, nameResolution.charset, password).use { zipFile ->
-            val headers = zipFile.fileHeaders
+            val headers = try {
+                zipFile.fileHeaders
+            } catch (e: ZipException) {
+                throw mapZipException(e, isEncryptedEntry = false, passwordProvided = passwordProvided)
+            }
             val matchingHeaders = headers.mapIndexedNotNull { index, header ->
                 val sanitized = resolveEntryPathOrNull(index, header, nameResolution) ?: return@mapIndexedNotNull null
                 if (matchesArchiveSelection(sanitized, selectedPaths)) Pair(header, sanitized) else null
             }
 
-            if (matchingHeaders.any { (h, _) -> h.isEncrypted && !h.isDirectory } && (password == null || password.isEmpty())) {
+            if (matchingHeaders.any { (h, _) -> h.isEncrypted && !h.isDirectory } && !passwordProvided) {
                 throw ArchiveDomainException(ArchiveError.PasswordRequired)
             }
 
@@ -81,9 +96,11 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             val totalEntries = matchingHeaders.size
             var processedBytes = 0L
             var completed = 0
+            val guard = ArchiveExtractionGuard.ExtractionSession(compressedArchiveBytes = archiveFile.length())
 
             for ((header, sanitizedPath) in matchingHeaders) {
                 if (isCancelled()) throw InterruptedOperationException()
+                guard.onEntryStarted(sanitizedPath, if (header.isDirectory) 0L else header.uncompressedSize.coerceAtLeast(0L))
                 if (header.isDirectory) {
                     target.ensureDirectory(sanitizedPath)
                     completed++
@@ -99,6 +116,7 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                 output = outStream,
                                 isCancelled = isCancelled,
                                 onChunkCopied = { chunk ->
+                                    guard.onBytesExtracted(chunk)
                                     processedBytes += chunk
                                     observer.onProgress(
                                         processedBytes,
@@ -112,7 +130,11 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                         }
                     }
                 } catch (e: ZipException) {
-                    throw mapZipException(e)
+                    throw mapZipException(
+                        e = e,
+                        isEncryptedEntry = header.isEncrypted,
+                        passwordProvided = passwordProvided,
+                    )
                 }
                 completed++
                 observer.onProgress(processedBytes, totalBytes, sanitizedPath, completed, totalEntries)
@@ -127,28 +149,18 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         password: CharArray?,
         isCancelled: () -> Boolean,
         observer: ProgressObserver,
-    ): Int {
-        val parentDir = outputArchiveFile.parentFile?.apply { mkdirs() }
-        val tempFile = File.createTempFile(".zip_create_", ".tmp", parentDir)
-        try {
-            if (tempFile.exists()) tempFile.delete()
-            val count = if (sources.isEmpty()) {
-                writeEmptyZip(tempFile)
-                0
-            } else {
-                createZipWriter(tempFile, password).use { zipFile ->
-                    writeEntries(zipFile, sources, password, isCancelled, observer)
-                }
-            }
-            if (isCancelled()) throw InterruptedOperationException()
-            verifyArchive(tempFile, password)
-            replaceFileAtomically(tempFile, outputArchiveFile)
-            return count
-        } finally {
-            if (tempFile.exists()) {
-                tempFile.delete()
+    ): Int = withStagedTempFile(outputArchiveFile, ".zip_create_", isCancelled) { tempFile ->
+        val count = if (sources.isEmpty()) {
+            writeEmptyZip(tempFile)
+            0
+        } else {
+            createZipWriter(tempFile, password).use { zipFile ->
+                writeEntries(zipFile, sources, password, isCancelled, observer)
             }
         }
+        if (isCancelled()) throw InterruptedOperationException()
+        verifyArchive(tempFile, password, isCancelled = isCancelled)
+        count
     }
 
     fun addEntries(
@@ -196,10 +208,16 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         archiveFile: File,
         password: CharArray?,
         expectedPaths: Set<String>? = null,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
     ) {
         val nameResolution = inspectZipNames(archiveFile)
+        val passwordProvided = password != null && password.isNotEmpty()
         openZipFile(archiveFile, nameResolution.charset, password).use { zipFile ->
-            val headers = zipFile.fileHeaders
+            val headers = try {
+                zipFile.fileHeaders
+            } catch (e: ZipException) {
+                throw mapZipException(e, isEncryptedEntry = false, passwordProvided = passwordProvided)
+            }
             val actualPaths = headers.mapIndexedNotNull { index, header ->
                 resolveEntryPathOrNull(index, header, nameResolution)
             }.toSet()
@@ -208,20 +226,20 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                     ArchiveError.CorruptedArchive("ZIP verification failed: entry list mismatch"),
                 )
             }
-            val buffer = ByteArray(16 * 1024)
             for (header in headers) {
+                if (isCancelled()) throw InterruptedOperationException()
                 if (header.isDirectory) continue
-                if (header.isEncrypted && (password == null || password.isEmpty())) {
-                    continue
-                }
+                if (header.isEncrypted && !passwordProvided) continue
                 try {
                     zipFile.getInputStream(header).use { stream ->
-                        while (stream.read(buffer) != -1) {
-                            continue
-                        }
+                        drainStreamWithCancellation(stream, isCancelled = isCancelled)
                     }
                 } catch (e: ZipException) {
-                    throw mapZipException(e)
+                    throw mapZipException(
+                        e = e,
+                        isEncryptedEntry = header.isEncrypted,
+                        passwordProvided = passwordProvided,
+                    )
                 }
             }
         }
@@ -242,16 +260,17 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     ): RebuildResult {
         val nameResolution = inspectZipNames(archiveFile)
         val passwordProvided = password != null && password.isNotEmpty()
-        val parentDir = archiveFile.parentFile?.apply { mkdirs() }
-        val tempFile = File.createTempFile(".zip_mod_", ".tmp", parentDir)
-        try {
-            if (tempFile.exists()) tempFile.delete()
+        return withStagedTempFile(archiveFile, ".zip_mod_", isCancelled) { tempFile ->
             val expectedPaths = LinkedHashSet<String>()
             var removedCount = 0
             var totalRemaining = 0
 
             openZipFile(archiveFile, nameResolution.charset, password).use { sourceZip ->
-                val allHeaders = sourceZip.fileHeaders
+                val allHeaders = try {
+                    sourceZip.fileHeaders
+                } catch (e: ZipException) {
+                    throw mapZipException(e, isEncryptedEntry = false, passwordProvided = passwordProvided)
+                }
                 val survivingHeaders = mutableListOf<Pair<FileHeader, String>>()
                 val headersToRemove = mutableListOf<FileHeader>()
 
@@ -275,7 +294,7 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                     if (!passwordProvided) {
                         throw ArchiveDomainException(ArchiveError.PasswordRequired)
                     }
-                    verifyPasswordAgainstEncryptedHeader(sourceZip, allHeaders)
+                    verifyPasswordAgainstEncryptedHeader(sourceZip, allHeaders, isCancelled)
                 }
 
                 if (survivingHeaders.isEmpty() && extraSources.isEmpty()) {
@@ -316,7 +335,11 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                                         destZip.addStream(counted, params)
                                     }
                                 } catch (e: ZipException) {
-                                    throw mapZipException(e)
+                                    throw mapZipException(
+                                        e = e,
+                                        isEncryptedEntry = header.isEncrypted,
+                                        passwordProvided = passwordProvided,
+                                    )
                                 }
                             }
                             completed++
@@ -353,13 +376,8 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             }
 
             if (isCancelled()) throw InterruptedOperationException()
-            verifyArchive(tempFile, password, expectedPaths)
-            replaceFileAtomically(tempFile, archiveFile)
-            return RebuildResult(removedCount = removedCount, totalRemaining = totalRemaining)
-        } finally {
-            if (tempFile.exists()) {
-                tempFile.delete()
-            }
+            verifyArchive(tempFile, password, expectedPaths, isCancelled)
+            RebuildResult(removedCount = removedCount, totalRemaining = totalRemaining)
         }
     }
 
@@ -445,8 +463,13 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     private fun openZipFile(file: File, charset: Charset, password: CharArray?): ZipFile {
         val zipFile = ZipFile(file)
         zipFile.charset = charset
-        if (!zipFile.isValidZipFile) {
-            zipFile.close()
+        val valid = try {
+            zipFile.isValidZipFile
+        } catch (_: Exception) {
+            false
+        }
+        if (!valid) {
+            runCatching { zipFile.close() }
             throw ArchiveDomainException(ArchiveError.CorruptedArchive("Invalid ZIP archive"))
         }
         if (password != null && password.isNotEmpty()) {
@@ -455,27 +478,59 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
         return zipFile
     }
 
-    private fun verifyPasswordAgainstEncryptedHeader(zipFile: ZipFile, headers: List<FileHeader>) {
-        val encryptedHeader = headers.firstOrNull { it.isEncrypted && !it.isDirectory } ?: return
+    private fun verifyPasswordAgainstEncryptedHeader(
+        zipFile: ZipFile,
+        headers: List<FileHeader>,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+    ) {
+        val encryptedHeader = headers
+            .filter { it.isEncrypted && !it.isDirectory }
+            .minByOrNull { it.compressedSize.coerceAtLeast(0L) }
+            ?: return
         try {
-            val buffer = ByteArray(4096)
             zipFile.getInputStream(encryptedHeader).use { stream ->
-                while (stream.read(buffer) != -1) {
-                    continue
-                }
+                drainStreamWithCancellation(
+                    input = stream,
+                    maxBytes = MAX_PASSWORD_VERIFY_BYTES,
+                    bufferSize = 4096,
+                    isCancelled = isCancelled,
+                )
             }
         } catch (e: ZipException) {
-            throw mapZipException(e)
+            throw mapZipException(e, isEncryptedEntry = true, passwordProvided = true)
         }
     }
 
-    private fun mapZipException(e: ZipException): Throwable {
+    private fun mapZipException(
+        e: ZipException,
+        isEncryptedEntry: Boolean,
+        passwordProvided: Boolean,
+    ): Throwable {
+        val msg = e.message.orEmpty()
         if (e.type == ZipException.Type.WRONG_PASSWORD ||
-            e.message?.contains("Wrong password", ignoreCase = true) == true
+            msg.contains("Wrong password", ignoreCase = true)
         ) {
             return ArchiveDomainException(ArchiveError.InvalidPassword, e)
         }
-        return e
+        if (isEncryptedEntry && !passwordProvided) {
+            return ArchiveDomainException(ArchiveError.PasswordRequired, e)
+        }
+        if (isEncryptedEntry && passwordProvided && (
+            e.type == ZipException.Type.CHECKSUM_MISMATCH ||
+                msg.contains("CRC", ignoreCase = true) ||
+                msg.contains("Mac", ignoreCase = true) ||
+                e.cause is java.util.zip.ZipException
+            )
+        ) {
+            return ArchiveDomainException(ArchiveError.InvalidPassword, e)
+        }
+        return ArchiveDomainException(
+            ArchiveError.CorruptedArchive(
+                detail = e.message,
+                technicalDetail = "ZipException: ${e.message ?: e.type.name}",
+            ),
+            e,
+        )
     }
 
     private fun writeEmptyZip(file: File) {
@@ -530,7 +585,7 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             return ZipNameResolution(Charsets.UTF_8, emptyMap())
         }
 
@@ -557,18 +612,15 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     }
 
     private fun resolveFallbackCharset(rawNonUtf8Names: List<ByteArray>): Charset {
-        if (rawNonUtf8Names.isEmpty()) {
-            return Charsets.UTF_8
-        }
-
-        if (rawNonUtf8Names.all { isValidUtf8(it) }) {
+        if (rawNonUtf8Names.isEmpty() || rawNonUtf8Names.all { isValidUtf8(it) }) {
             return Charsets.UTF_8
         }
 
         val candidates = buildList {
-            runCatching { add(Charset.forName("IBM866")) }
-            runCatching { add(Charset.forName("windows-1251")) }
-            runCatching { add(Charset.forName("IBM437")) }
+            findCharset("IBM866", "CP866")?.let(::add)
+            findCharset("windows-1251", "CP1251")?.let(::add)
+            findCharset("IBM437", "CP437")?.let(::add)
+            findCharset("windows-1252")?.let(::add)
         }
         if (candidates.isEmpty()) {
             return Charsets.UTF_8
@@ -586,6 +638,14 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
             }
         }
         return bestCharset
+    }
+
+    private fun findCharset(vararg names: String): Charset? {
+        for (name in names) {
+            val found = runCatching { Charset.forName(name) }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun isValidUtf8(bytes: ByteArray): Boolean {
@@ -620,13 +680,14 @@ class ZipArchiveEngine @Inject constructor() : ArchiveFormatEngine {
 
     private companion object {
         const val UNICODE_PATH_EXTRA_HEADER_ID = 0x7075L
+        const val MAX_PASSWORD_VERIFY_BYTES = 8L * 1024L * 1024L
     }
 }
 
 internal class CountingInputStream(
-    private val delegate: java.io.InputStream,
+    delegate: InputStream,
     private val onBytesRead: (Long) -> Unit,
-) : java.io.FilterInputStream(delegate) {
+) : FilterInputStream(delegate) {
     override fun read(): Int {
         val b = super.read()
         if (b != -1) onBytesRead(1L)

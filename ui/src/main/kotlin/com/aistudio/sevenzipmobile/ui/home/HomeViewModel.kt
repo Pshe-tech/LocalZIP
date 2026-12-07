@@ -11,6 +11,7 @@ import com.aistudio.sevenzipmobile.domain.model.SafSourceItem
 import com.aistudio.sevenzipmobile.domain.repository.BackgroundArchiveScheduler
 import com.aistudio.sevenzipmobile.domain.usecase.RecentArchivesUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,9 @@ data class HomeUiState(
     val selectedCreateFormat: ArchiveFormat = ArchiveFormat.ZIP,
     val createArchiveName: String = "archive.zip",
     val pendingExtractArchive: ArchiveMetadata? = null,
+    val needsExtractPassword: Boolean = false,
+    val extractPasswordError: Boolean = false,
+    val isVerifyingExtractPassword: Boolean = false,
 ) {
     val hasActiveFilters: Boolean
         get() = searchQuery.isNotBlank() || selectedFormatFilter != null
@@ -53,6 +57,9 @@ class HomeViewModel @Inject constructor(
 ) : ViewModel() {
 
     private var pendingCreatePassword: CharArray? = null
+    private var pendingExtractTreeUri: String? = savedStateHandle[KEY_PENDING_EXTRACT_DEST_URI]
+    private var pendingExtractTitle: String = savedStateHandle[KEY_PENDING_EXTRACT_TITLE] ?: ""
+    private var extractCheckJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         HomeUiState(
@@ -65,6 +72,8 @@ class HomeViewModel @Inject constructor(
                 ?.let { runCatching { ArchiveFormat.valueOf(it) }.getOrNull() }
                 ?: ArchiveFormat.ZIP,
             pendingExtractArchive = restorePendingExtractArchive(savedStateHandle),
+            needsExtractPassword = !pendingExtractTreeUri.isNullOrBlank() &&
+                restorePendingExtractArchive(savedStateHandle) != null,
         ),
     )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -178,32 +187,163 @@ class HomeViewModel @Inject constructor(
     }
 
     fun onPrepareExtract(metadata: ArchiveMetadata) {
+        extractCheckJob?.cancel()
         savedStateHandle[KEY_PENDING_EXTRACT_URI] = metadata.uriString
         savedStateHandle[KEY_PENDING_EXTRACT_NAME] = metadata.displayName
         savedStateHandle[KEY_PENDING_EXTRACT_FORMAT] = metadata.format.name
-        _uiState.update { it.copy(pendingExtractArchive = metadata) }
+        savedStateHandle[KEY_PENDING_EXTRACT_DEST_URI] = null
+        savedStateHandle[KEY_PENDING_EXTRACT_TITLE] = null
+        pendingExtractTreeUri = null
+        pendingExtractTitle = ""
+        _uiState.update {
+            it.copy(
+                pendingExtractArchive = metadata,
+                needsExtractPassword = false,
+                extractPasswordError = false,
+                isVerifyingExtractPassword = false,
+            )
+        }
     }
 
     fun onExtractDestinationPicked(treeUriString: String, title: String) {
         val archive = _uiState.value.pendingExtractArchive ?: return
-        onClearPendingExtract()
-        val opId = scheduler.enqueueExtractArchive(
-            archiveUri = archive.uriString,
-            archiveName = archive.displayName,
-            destinationTreeUri = treeUriString,
-            selectedPaths = null,
-            password = null,
-        )
-        viewModelScope.launch {
-            _navigationEvents.send(HomeNavigationEvent.OpenProgress(opId, title))
+        extractCheckJob?.cancel()
+        if (!archive.format.supportsEncryption) {
+            enqueueExtractAndClear(archive, treeUriString, password = null, title = title)
+            return
         }
+        extractCheckJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, activeError = null) }
+            when (val result = recentArchivesUseCase.listContents(archive.uriString, password = null)) {
+                is ArchiveResult.Success -> {
+                    _uiState.update { it.copy(isLoading = false) }
+                    if (result.data.any { entry -> entry.isEncrypted && !entry.isDirectory }) {
+                        promptExtractPassword(treeUriString, title)
+                    } else {
+                        enqueueExtractAndClear(archive, treeUriString, password = null, title = title)
+                    }
+                }
+                is ArchiveResult.Error -> {
+                    _uiState.update { it.copy(isLoading = false) }
+                    when (result.error) {
+                        ArchiveError.PasswordRequired,
+                        ArchiveError.InvalidPassword -> promptExtractPassword(treeUriString, title)
+                        else -> {
+                            onClearPendingExtract()
+                            _uiState.update { it.copy(activeError = result.error) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun onSubmitExtractPassword(password: CharArray) {
+        val archive = _uiState.value.pendingExtractArchive
+        val destTreeUri = pendingExtractTreeUri
+        val title = pendingExtractTitle
+        if (archive == null || destTreeUri.isNullOrBlank()) {
+            password.fill('\u0000')
+            onClearPendingExtract()
+            return
+        }
+        extractCheckJob?.cancel()
+        extractCheckJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isVerifyingExtractPassword = true,
+                    extractPasswordError = false,
+                )
+            }
+            try {
+                when (val result = recentArchivesUseCase.listContents(archive.uriString, password)) {
+                    is ArchiveResult.Success -> {
+                        enqueueExtractAndClear(
+                            archive = archive,
+                            treeUriString = destTreeUri,
+                            password = password,
+                            title = title,
+                        )
+                    }
+                    is ArchiveResult.Error -> {
+                        when (result.error) {
+                            ArchiveError.PasswordRequired,
+                            ArchiveError.InvalidPassword -> {
+                                _uiState.update {
+                                    it.copy(
+                                        needsExtractPassword = true,
+                                        extractPasswordError = true,
+                                        isVerifyingExtractPassword = false,
+                                    )
+                                }
+                            }
+                            else -> {
+                                onClearPendingExtract()
+                                _uiState.update { it.copy(activeError = result.error) }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                password.fill('\u0000')
+            }
+        }
+    }
+
+    fun onDismissExtractPassword() {
+        extractCheckJob?.cancel()
+        onClearPendingExtract()
     }
 
     fun onClearPendingExtract() {
         savedStateHandle[KEY_PENDING_EXTRACT_URI] = null
         savedStateHandle[KEY_PENDING_EXTRACT_NAME] = null
         savedStateHandle[KEY_PENDING_EXTRACT_FORMAT] = null
-        _uiState.update { it.copy(pendingExtractArchive = null) }
+        savedStateHandle[KEY_PENDING_EXTRACT_DEST_URI] = null
+        savedStateHandle[KEY_PENDING_EXTRACT_TITLE] = null
+        pendingExtractTreeUri = null
+        pendingExtractTitle = ""
+        _uiState.update {
+            it.copy(
+                pendingExtractArchive = null,
+                needsExtractPassword = false,
+                extractPasswordError = false,
+                isVerifyingExtractPassword = false,
+            )
+        }
+    }
+
+    private fun promptExtractPassword(treeUriString: String, title: String) {
+        pendingExtractTreeUri = treeUriString
+        pendingExtractTitle = title
+        savedStateHandle[KEY_PENDING_EXTRACT_DEST_URI] = treeUriString
+        savedStateHandle[KEY_PENDING_EXTRACT_TITLE] = title
+        _uiState.update {
+            it.copy(
+                needsExtractPassword = true,
+                extractPasswordError = false,
+                isVerifyingExtractPassword = false,
+            )
+        }
+    }
+
+    private fun enqueueExtractAndClear(
+        archive: ArchiveMetadata,
+        treeUriString: String,
+        password: CharArray?,
+        title: String,
+    ) {
+        onClearPendingExtract()
+        val opId = scheduler.enqueueExtractArchive(
+            archiveUri = archive.uriString,
+            archiveName = archive.displayName,
+            destinationTreeUri = treeUriString,
+            selectedPaths = null,
+            password = password,
+        )
+        viewModelScope.launch {
+            _navigationEvents.send(HomeNavigationEvent.OpenProgress(opId, title))
+        }
     }
 
     fun onRemoveRecent(uriString: String) {
@@ -452,6 +592,7 @@ class HomeViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        extractCheckJob?.cancel()
         clearPendingCreatePassword()
         super.onCleared()
     }
@@ -470,6 +611,8 @@ class HomeViewModel @Inject constructor(
         const val KEY_PENDING_EXTRACT_URI = "pending_extract_uri"
         const val KEY_PENDING_EXTRACT_NAME = "pending_extract_name"
         const val KEY_PENDING_EXTRACT_FORMAT = "pending_extract_format"
+        const val KEY_PENDING_EXTRACT_DEST_URI = "pending_extract_dest_uri"
+        const val KEY_PENDING_EXTRACT_TITLE = "pending_extract_title"
 
         fun restorePendingExtractArchive(savedStateHandle: SavedStateHandle): ArchiveMetadata? {
             val uri = savedStateHandle.get<String>(KEY_PENDING_EXTRACT_URI)?.takeIf { it.isNotBlank() }

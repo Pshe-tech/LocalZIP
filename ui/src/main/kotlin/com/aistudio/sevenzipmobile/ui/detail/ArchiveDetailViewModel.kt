@@ -1,5 +1,6 @@
 package com.aistudio.sevenzipmobile.ui.detail
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,8 +31,10 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
+@Immutable
 data class DisplayArchiveNode(
     val fullPath: String,
     val name: String,
@@ -56,6 +59,7 @@ data class ArchiveDetailUiState(
     val isLoading: Boolean = true,
     val needsPassword: Boolean = false,
     val passwordError: Boolean = false,
+    val isVerifyingPassword: Boolean = false,
     val passwordPromptPurpose: PasswordPromptPurpose = PasswordPromptPurpose.OpenArchive,
     val isReadOnlyHeaderEncrypted: Boolean = false,
     val error: ArchiveError? = null,
@@ -103,6 +107,7 @@ class ArchiveDetailViewModel @Inject constructor(
     private var pendingPasswordAction: PendingPasswordAction? = null
     private var loadJob: Job? = null
     private var previewJob: Job? = null
+    private var treeFilterJob: Job? = null
     private var activePreviewToken: String? = null
     private var previewHandedOffToExternal: Boolean = false
 
@@ -134,11 +139,23 @@ class ArchiveDetailViewModel @Inject constructor(
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
+            if (_uiState.value.format == null) {
+                val metadata = recentArchivesUseCase.inspectAndTrack(uri).getOrNull()
+                if (metadata != null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            format = metadata.format,
+                            archiveName = state.archiveName.ifBlank { metadata.displayName },
+                        )
+                    }
+                }
+            }
             _uiState.update { state ->
                 state.copy(
                     isLoading = state.allEntries.isEmpty(),
                     error = null,
                     passwordError = false,
+                    isVerifyingPassword = false,
                 )
             }
             try {
@@ -161,6 +178,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         isLoading = false,
                                         needsPassword = true,
                                         passwordError = password != null && password.isNotEmpty(),
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                         isReadOnlyHeaderEncrypted = state.isReadOnlyHeaderEncrypted || isHeaderEncryptedSevenZ,
                                     )
@@ -175,12 +193,17 @@ class ArchiveDetailViewModel @Inject constructor(
                                         isLoading = false,
                                         needsPassword = true,
                                         passwordError = true,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                     )
                                 }
                             }
                             else -> _uiState.update {
-                                it.copy(isLoading = false, error = result.error)
+                                it.copy(
+                                    isLoading = false,
+                                    isVerifyingPassword = false,
+                                    error = result.error,
+                                )
                             }
                         }
                     }
@@ -218,7 +241,13 @@ class ArchiveDetailViewModel @Inject constructor(
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
-            _uiState.update { it.copy(passwordError = false, error = null) }
+            _uiState.update {
+                it.copy(
+                    passwordError = false,
+                    isVerifyingPassword = true,
+                    error = null,
+                )
+            }
             try {
                 when (val result = listArchiveContentsUseCase(uri, password)) {
                     is ArchiveResult.Success -> {
@@ -242,12 +271,22 @@ class ArchiveDetailViewModel @Inject constructor(
                         when (result.error) {
                             ArchiveError.PasswordRequired,
                             ArchiveError.InvalidPassword -> _uiState.update {
-                                it.copy(isLoading = false, needsPassword = true, passwordError = true)
+                                it.copy(
+                                    isLoading = false,
+                                    needsPassword = true,
+                                    passwordError = true,
+                                    isVerifyingPassword = false,
+                                )
                             }
                             else -> {
                                 pendingPasswordAction = null
                                 _uiState.update {
-                                    it.copy(isLoading = false, needsPassword = false, error = result.error)
+                                    it.copy(
+                                        isLoading = false,
+                                        needsPassword = false,
+                                        isVerifyingPassword = false,
+                                        error = result.error,
+                                    )
                                 }
                             }
                         }
@@ -259,55 +298,78 @@ class ArchiveDetailViewModel @Inject constructor(
         }
     }
 
-    private fun applyLoadedEntries(entries: List<ArchiveEntry>, password: CharArray?) {
+    private suspend fun applyLoadedEntries(entries: List<ArchiveEntry>, password: CharArray?) {
         storeActivePassword(password)
+        treeFilterJob?.cancel()
         val detectedHeaderEncrypted = entries.any { it.isHeaderEncrypted }
-        val validPaths = entries.map { it.path.trimEnd('/') }.toSet()
-        _uiState.update { state ->
-            val resolvedFolder = resolveExistingFolder(validPaths, state.currentFolder)
-            if (resolvedFolder != state.currentFolder) {
-                savedStateHandle[KEY_CURRENT_FOLDER] = resolvedFolder
+        val currentSnapshot = _uiState.value
+        val (resolvedFolder, computedVisible) = if (entries.size > ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            withContext(Dispatchers.Default) {
+                val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+                val folder = ArchiveTreeBuilder.resolveExistingFolder(validPaths, currentSnapshot.currentFolder)
+                folder to ArchiveTreeBuilder.buildVisibleNodes(entries, folder, currentSnapshot.searchQuery)
             }
+        } else {
+            val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+            val folder = ArchiveTreeBuilder.resolveExistingFolder(validPaths, currentSnapshot.currentFolder)
+            folder to ArchiveTreeBuilder.buildVisibleNodes(entries, folder, currentSnapshot.searchQuery)
+        }
+        val validPaths = entries.mapTo(HashSet(entries.size)) { it.path.trimEnd('/') }
+        if (resolvedFolder != currentSnapshot.currentFolder) {
+            savedStateHandle[KEY_CURRENT_FOLDER] = resolvedFolder
+        }
+        _uiState.update { state ->
             val prunedSelected = state.selectedPaths.filterTo(LinkedHashSet()) { sel ->
                 sel in validPaths || validPaths.any { it.startsWith("$sel/") }
+            }
+            val visible = if (state.currentFolder == currentSnapshot.currentFolder &&
+                state.searchQuery == currentSnapshot.searchQuery
+            ) {
+                computedVisible
+            } else {
+                ArchiveTreeBuilder.buildVisibleNodes(entries, resolvedFolder, state.searchQuery)
             }
             state.copy(
                 isLoading = false,
                 needsPassword = false,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                 isReadOnlyHeaderEncrypted = state.isReadOnlyHeaderEncrypted || detectedHeaderEncrypted,
                 currentFolder = resolvedFolder,
                 selectedPaths = prunedSelected,
                 isSelectionMode = state.isSelectionMode && (prunedSelected.isNotEmpty() || entries.isNotEmpty()),
                 allEntries = entries,
-                visibleNodes = buildVisibleNodes(entries, resolvedFolder, state.searchQuery),
+                visibleNodes = visible,
             )
         }
-    }
-
-    private fun resolveExistingFolder(validPaths: Set<String>, currentFolder: String): String {
-        var candidate = currentFolder.trim('/')
-        while (candidate.isNotEmpty()) {
-            val prefix = "$candidate/"
-            if (candidate in validPaths || validPaths.any { it.startsWith(prefix) }) {
-                return candidate
-            }
-            candidate = if (candidate.contains('/')) candidate.substringBeforeLast('/') else ""
-        }
-        return ""
     }
 
     fun onEnterFolder(folderPath: String) {
         savedStateHandle[KEY_CURRENT_FOLDER] = folderPath
-        _uiState.update { state ->
-            state.copy(
-                currentFolder = folderPath,
-                isSelectionMode = false,
-                selectedPaths = emptySet(),
-                isBulkDeleteDialogVisible = false,
-                visibleNodes = buildVisibleNodes(state.allEntries, folderPath, state.searchQuery),
-            )
+        treeFilterJob?.cancel()
+        val snapshot = _uiState.value
+        if (snapshot.allEntries.size <= ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            val visible = ArchiveTreeBuilder.buildVisibleNodes(snapshot.allEntries, folderPath, snapshot.searchQuery)
+            _uiState.update { state ->
+                state.copy(
+                    currentFolder = folderPath,
+                    isSelectionMode = false,
+                    selectedPaths = emptySet(),
+                    isBulkDeleteDialogVisible = false,
+                    visibleNodes = visible,
+                )
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    currentFolder = folderPath,
+                    isSelectionMode = false,
+                    selectedPaths = emptySet(),
+                    isBulkDeleteDialogVisible = false,
+                )
+            }
+            scheduleAsyncTreeProjection(folderPath, snapshot.searchQuery)
         }
     }
 
@@ -321,11 +383,35 @@ class ArchiveDetailViewModel @Inject constructor(
 
     fun onSearchQueryChanged(query: String) {
         savedStateHandle[KEY_SEARCH_QUERY] = query
-        _uiState.update { state ->
-            state.copy(
-                searchQuery = query,
-                visibleNodes = buildVisibleNodes(state.allEntries, state.currentFolder, query),
-            )
+        treeFilterJob?.cancel()
+        val snapshot = _uiState.value
+        if (snapshot.allEntries.size <= ArchiveTreeBuilder.ASYNC_COMPUTE_THRESHOLD) {
+            val visible = ArchiveTreeBuilder.buildVisibleNodes(snapshot.allEntries, snapshot.currentFolder, query)
+            _uiState.update { state ->
+                state.copy(
+                    searchQuery = query,
+                    visibleNodes = visible,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(searchQuery = query) }
+            scheduleAsyncTreeProjection(snapshot.currentFolder, query)
+        }
+    }
+
+    private fun scheduleAsyncTreeProjection(targetFolder: String, targetQuery: String) {
+        treeFilterJob = viewModelScope.launch {
+            val entries = _uiState.value.allEntries
+            val projected = withContext(Dispatchers.Default) {
+                ArchiveTreeBuilder.buildVisibleNodes(entries, targetFolder, targetQuery)
+            }
+            _uiState.update { state ->
+                if (state.currentFolder == targetFolder && state.searchQuery == targetQuery) {
+                    state.copy(visibleNodes = projected)
+                } else {
+                    state
+                }
+            }
         }
     }
 
@@ -390,7 +476,8 @@ class ArchiveDetailViewModel @Inject constructor(
     fun onExtract(destinationTreeUri: String, selectedOnly: Boolean, progressTitle: String) {
         val state = _uiState.value
         if (selectedOnly && state.selectedPaths.isEmpty()) return
-        if (requiresPasswordForArchiveAction()) {
+        val selection = if (selectedOnly) state.selectedPaths else null
+        if (requiresPasswordForSelection(selection)) {
             promptForPassword(
                 action = PendingPasswordAction.Extract(
                     destinationTreeUri = destinationTreeUri,
@@ -424,7 +511,7 @@ class ArchiveDetailViewModel @Inject constructor(
 
     fun onAddFilesToArchive(fileUris: List<String>, progressTitle: String) {
         if (fileUris.isEmpty() || !canModifyCurrentArchive()) return
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForArchiveMutation()) {
             promptForPassword(
                 action = PendingPasswordAction.AddFiles(
                     fileUris = fileUris,
@@ -486,7 +573,7 @@ class ArchiveDetailViewModel @Inject constructor(
     fun onDeleteSelectedEntries(progressTitle: String) {
         val state = _uiState.value
         if (state.selectedPaths.isEmpty() || !canModifyCurrentArchive()) return
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForArchiveMutation()) {
             promptForPassword(
                 action = PendingPasswordAction.DeleteEntries(progressTitle),
                 purpose = PasswordPromptPurpose.DeleteEntries(state.selectedPaths.size),
@@ -574,7 +661,7 @@ class ArchiveDetailViewModel @Inject constructor(
         destinationTreeUri: String,
         progressTitle: String,
     ) {
-        if (requiresPasswordForArchiveAction()) {
+        if (requiresPasswordForSelection(setOf(entryPath))) {
             onClosePreview()
             promptForPassword(
                 action = PendingPasswordAction.ExtractSingle(
@@ -619,6 +706,7 @@ class ArchiveDetailViewModel @Inject constructor(
                 previewState = if (hidePreview) PreviewUiState.Hidden else state.previewState,
                 needsPassword = true,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = purpose,
             )
         }
@@ -643,7 +731,12 @@ class ArchiveDetailViewModel @Inject constructor(
                 it.copy(previewState = PreviewUiState.Loading(entryPath = entryPath, fileName = fileName))
             }
         } else {
-            _uiState.update { it.copy(passwordError = false) }
+            _uiState.update {
+                it.copy(
+                    passwordError = false,
+                    isVerifyingPassword = true,
+                )
+            }
         }
 
         previewJob = viewModelScope.launch {
@@ -669,6 +762,7 @@ class ArchiveDetailViewModel @Inject constructor(
                             it.copy(
                                 needsPassword = false,
                                 passwordError = false,
+                                isVerifyingPassword = false,
                                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                 previewState = PreviewUiState.Ready(result.data),
                             )
@@ -683,6 +777,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         previewState = PreviewUiState.Hidden,
                                         needsPassword = true,
                                         passwordError = candidatePassword != null && candidatePassword.isNotEmpty(),
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.PreviewEntry(fileName),
                                     )
                                 }
@@ -694,6 +789,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                         previewState = PreviewUiState.Hidden,
                                         needsPassword = true,
                                         passwordError = true,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.PreviewEntry(fileName),
                                     )
                                 }
@@ -704,6 +800,7 @@ class ArchiveDetailViewModel @Inject constructor(
                                     it.copy(
                                         needsPassword = false,
                                         passwordError = false,
+                                        isVerifyingPassword = false,
                                         passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
                                         previewState = PreviewUiState.Failed(
                                             entryPath = entryPath,
@@ -729,8 +826,24 @@ class ArchiveDetailViewModel @Inject constructor(
         return state.format?.canModifyEntries == true && !state.isReadOnlyHeaderEncrypted
     }
 
-    private fun requiresPasswordForArchiveAction(): Boolean =
+    private fun requiresPasswordForArchiveMutation(): Boolean =
         activePassword == null && _uiState.value.allEntries.any { it.isEncrypted }
+
+    private fun requiresPasswordForSelection(selectedPaths: Set<String>?): Boolean {
+        if (activePassword != null) return false
+        val state = _uiState.value
+        if (state.format == ArchiveFormat.ZIP && selectedPaths != null) {
+            return state.allEntries.any { entry ->
+                !entry.isDirectory &&
+                    entry.isEncrypted &&
+                    selectedPaths.any { sel ->
+                        val cleanEntry = entry.path.trimEnd('/')
+                        cleanEntry == sel || cleanEntry.startsWith("$sel/")
+                    }
+            }
+        }
+        return state.allEntries.any { it.isEncrypted }
+    }
 
     private fun storeActivePassword(password: CharArray?) {
         if (password != null && password.isNotEmpty() && password !== activePassword) {
@@ -766,6 +879,7 @@ class ArchiveDetailViewModel @Inject constructor(
             it.copy(
                 needsPassword = false,
                 passwordError = false,
+                isVerifyingPassword = false,
                 passwordPromptPurpose = PasswordPromptPurpose.OpenArchive,
             )
         }
@@ -774,82 +888,12 @@ class ArchiveDetailViewModel @Inject constructor(
     override fun onCleared() {
         loadJob?.cancel()
         previewJob?.cancel()
+        treeFilterJob?.cancel()
         releaseActivePreviewIfUnused()
         activePassword?.fill('\u0000')
         activePassword = null
         pendingPasswordAction = null
         super.onCleared()
-    }
-
-    private fun buildVisibleNodes(
-        entries: List<ArchiveEntry>,
-        currentFolder: String,
-        query: String,
-    ): List<DisplayArchiveNode> {
-        val trimmedQuery = query.trim().lowercase()
-        if (trimmedQuery.isNotEmpty()) {
-            val deduplicated = LinkedHashMap<String, DisplayArchiveNode>()
-            for (entry in entries) {
-                val normalizedPath = entry.path.trimEnd('/')
-                if (normalizedPath.isEmpty()) continue
-                if (normalizedPath.lowercase().contains(trimmedQuery)) {
-                    deduplicated[normalizedPath] = DisplayArchiveNode(
-                        fullPath = normalizedPath,
-                        name = normalizedPath,
-                        isDirectory = entry.isDirectory,
-                        uncompressedSize = entry.uncompressedSize,
-                        compressedSize = entry.compressedSize,
-                        lastModifiedMillis = entry.lastModifiedMillis,
-                        isEncrypted = entry.isEncrypted,
-                    )
-                }
-            }
-            return deduplicated.values.sortedWith(
-                compareBy<DisplayArchiveNode> { !it.isDirectory }
-                    .thenBy { it.name.substringAfterLast('/').lowercase() },
-            )
-        }
-
-        val prefix = if (currentFolder.isEmpty()) "" else "$currentFolder/"
-        val nodes = LinkedHashMap<String, DisplayArchiveNode>()
-
-        for (entry in entries) {
-            val path = entry.path.trimEnd('/')
-            if (prefix.isNotEmpty() && !path.startsWith(prefix)) continue
-            val remainder = if (prefix.isEmpty()) path else path.removePrefix(prefix)
-            if (remainder.isEmpty()) continue
-
-            val slashIdx = remainder.indexOf('/')
-            if (slashIdx >= 0) {
-                val childFolderName = remainder.substring(0, slashIdx)
-                val childFolderPath = if (prefix.isEmpty()) childFolderName else "$prefix$childFolderName"
-                if (childFolderPath !in nodes) {
-                    nodes[childFolderPath] = DisplayArchiveNode(
-                        fullPath = childFolderPath,
-                        name = childFolderName,
-                        isDirectory = true,
-                        uncompressedSize = 0L,
-                        compressedSize = 0L,
-                        lastModifiedMillis = entry.lastModifiedMillis,
-                        isEncrypted = entry.isEncrypted,
-                    )
-                }
-            } else {
-                nodes[path] = DisplayArchiveNode(
-                    fullPath = path,
-                    name = remainder,
-                    isDirectory = entry.isDirectory,
-                    uncompressedSize = entry.uncompressedSize,
-                    compressedSize = entry.compressedSize,
-                    lastModifiedMillis = entry.lastModifiedMillis,
-                    isEncrypted = entry.isEncrypted,
-                )
-            }
-        }
-
-        return nodes.values.sortedWith(
-            compareBy<DisplayArchiveNode> { !it.isDirectory }.thenBy { it.name.lowercase() },
-        )
     }
 
     private companion object {

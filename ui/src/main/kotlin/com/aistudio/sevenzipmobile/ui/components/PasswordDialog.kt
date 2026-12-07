@@ -2,15 +2,21 @@ package com.aistudio.sevenzipmobile.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -48,9 +55,12 @@ fun PasswordPromptDialog(
     onConfirm: (CharArray) -> Unit,
     onDismiss: () -> Unit,
     purpose: PasswordPromptPurpose = PasswordPromptPurpose.OpenArchive,
+    isVerifying: Boolean = false,
 ) {
     var passwordText by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
+    var passwordVisible by rememberSaveable { mutableStateOf(false) }
+    var editedSinceError by remember(isInvalidPassword) { mutableStateOf(false) }
+    val showError = isInvalidPassword && !editedSinceError
 
     val messageText = when (purpose) {
         PasswordPromptPurpose.OpenArchive ->
@@ -79,8 +89,21 @@ fun PasswordPromptDialog(
         is PasswordPromptPurpose.DeleteEntries -> stringResource(R.string.action_password_continue_delete)
     }
 
+    val submitPassword = {
+        if (passwordText.isNotEmpty() && !isVerifying) {
+            val chars = passwordText.toCharArray()
+            passwordText = ""
+            editedSinceError = false
+            onConfirm(chars)
+        }
+    }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (!isVerifying) {
+                onDismiss()
+            }
+        },
         modifier = Modifier.testTag("password_prompt_dialog"),
         icon = {
             Icon(
@@ -91,7 +114,10 @@ fun PasswordPromptDialog(
         },
         title = { Text(text = stringResource(R.string.password_dialog_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = messageText,
                     style = MaterialTheme.typography.bodyMedium,
@@ -99,14 +125,20 @@ fun PasswordPromptDialog(
                 )
                 OutlinedTextField(
                     value = passwordText,
-                    onValueChange = { passwordText = it },
+                    onValueChange = { next ->
+                        passwordText = next
+                        if (isInvalidPassword) {
+                            editedSinceError = true
+                        }
+                    },
+                    enabled = !isVerifying,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("password_prompt_input"),
                     singleLine = true,
                     label = { Text(stringResource(R.string.password_dialog_hint)) },
-                    isError = isInvalidPassword,
-                    supportingText = if (isInvalidPassword) {
+                    isError = showError,
+                    supportingText = if (showError) {
                         { Text(stringResource(R.string.error_invalid_password)) }
                     } else {
                         null
@@ -121,13 +153,7 @@ fun PasswordPromptDialog(
                         imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(
-                        onDone = {
-                            if (passwordText.isNotEmpty()) {
-                                val chars = passwordText.toCharArray()
-                                passwordText = ""
-                                onConfirm(chars)
-                            }
-                        },
+                        onDone = { submitPassword() },
                     ),
                     trailingIcon = {
                         IconButton(
@@ -149,22 +175,26 @@ fun PasswordPromptDialog(
         },
         confirmButton = {
             Button(
-                onClick = {
-                    val chars = passwordText.toCharArray()
-                    passwordText = ""
-                    onConfirm(chars)
-                },
-                enabled = passwordText.isNotEmpty(),
+                onClick = submitPassword,
+                enabled = passwordText.isNotEmpty() && !isVerifying,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("password_unlock_button"),
             ) {
+                if (isVerifying) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(confirmLabel)
             }
         },
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
+                enabled = !isVerifying,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("password_cancel_button"),

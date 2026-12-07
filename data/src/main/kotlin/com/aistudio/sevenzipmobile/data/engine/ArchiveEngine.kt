@@ -178,6 +178,31 @@ internal fun replaceFileAtomically(stagedFile: File, targetFile: File) {
     }
 }
 
+internal inline fun <R> withStagedTempFile(
+    targetFile: File,
+    prefix: String,
+    isCancelled: () -> Boolean,
+    block: (File) -> R,
+): R {
+    val parentDir = targetFile.parentFile?.apply { mkdirs() }
+    val tempFile = File.createTempFile(prefix, ".tmp", parentDir)
+    try {
+        if (tempFile.exists()) {
+            tempFile.delete()
+        }
+        val result = block(tempFile)
+        if (isCancelled()) {
+            throw InterruptedOperationException()
+        }
+        replaceFileAtomically(tempFile, targetFile)
+        return result
+    } finally {
+        if (tempFile.exists()) {
+            tempFile.delete()
+        }
+    }
+}
+
 internal fun copyStreamWithProgress(
     input: InputStream,
     output: OutputStream,
@@ -200,6 +225,23 @@ internal fun copyStreamWithProgress(
             output.abort()
         }
         throw t
+    }
+}
+
+internal fun drainStreamWithCancellation(
+    input: InputStream,
+    maxBytes: Long = Long.MAX_VALUE,
+    bufferSize: Int = 16 * 1024,
+    isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+) {
+    val buffer = ByteArray(bufferSize)
+    var remaining = maxBytes
+    while (remaining > 0L) {
+        if (isCancelled()) throw InterruptedOperationException()
+        val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+        val read = input.read(buffer, 0, toRead)
+        if (read == -1) break
+        remaining -= read.toLong()
     }
 }
 
