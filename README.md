@@ -1,4 +1,4 @@
-# LocalZIP
+A local, standalone Android archiver in Material Design 3 style, operating strictly through the Storage Access Framework (SAF) with no network permissions, ads, or telemetry.
 
 A local, standalone Android archiver in Material Design 3 style, operating strictly through the Storage Access Framework (SAF) with no network permissions, ads, or telemetry.
 
