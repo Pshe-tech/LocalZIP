@@ -1,4 +1,4 @@
-package com.example
+package com.aistudio.sevenzipmobile
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
