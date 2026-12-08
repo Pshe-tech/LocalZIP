@@ -19,6 +19,12 @@ android {
   }
 }
 
+androidComponents {
+  beforeVariants { variantBuilder ->
+    variantBuilder.deviceTests.values.forEach { it.enable = false }
+  }
+}
+
 dependencies {
   implementation(project(":domain"))
 

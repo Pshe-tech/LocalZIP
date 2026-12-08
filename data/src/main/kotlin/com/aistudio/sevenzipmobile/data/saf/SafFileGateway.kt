@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.net.toUri
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.webkit.MimeTypeMap
@@ -96,7 +97,7 @@ class SafFileGateway @Inject constructor(
     }
 
     fun tryTakePersistablePermission(uriString: String, writeable: Boolean = false) {
-        val uri = Uri.parse(uriString)
+        val uri = uriString.toUri()
         if (uri.scheme == "file") return
         runCatching {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -112,7 +113,7 @@ class SafFileGateway @Inject constructor(
     }
 
     fun deleteSafDocument(uriString: String): Boolean {
-        val uri = Uri.parse(uriString)
+        val uri = uriString.toUri()
         if (uri.scheme == "file") {
             val file = resolveSafeLocalFile(uri, uriString)
             return !file.exists() || file.delete()
@@ -123,7 +124,7 @@ class SafFileGateway @Inject constructor(
 
     fun inspectArchiveMetadata(uriString: String): ArchiveMetadata? {
         val headerSample = readHeaderSample(uriString, ArchiveFormat.MAX_SIGNATURE_SNIFF_BYTES)
-        val uri = Uri.parse(uriString)
+        val uri = uriString.toUri()
         val (queriedName, size) = queryNameAndSize(uri)
         val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
         val formatFromName = ArchiveFormat.fromFileName(queriedName)
@@ -148,7 +149,7 @@ class SafFileGateway @Inject constructor(
 
     fun resolveSafSources(uris: List<String>, isTree: Boolean): List<SafSourceItem> {
         return uris.mapNotNull { uriStr ->
-            val uri = Uri.parse(uriStr)
+            val uri = uriStr.toUri()
             if (isTree) {
                 val doc = DocumentFile.fromTreeUri(context, uri) ?: return@mapNotNull null
                 SafSourceItem(
@@ -177,7 +178,7 @@ class SafFileGateway @Inject constructor(
         val usedRootNames = HashSet<String>()
         for (source in sources) {
             if (isCancelled()) throw InterruptedOperationException()
-            val uri = Uri.parse(source.uriString)
+            val uri = source.uriString.toUri()
             if (source.isDirectory) {
                 if (uri.scheme == "file") {
                     val dirFile = resolveSafeLocalFile(uri, source.uriString).takeIf { it.isDirectory } ?: continue
@@ -234,7 +235,7 @@ class SafFileGateway @Inject constructor(
     }
 
     fun openInputStream(uriString: String): InputStream {
-        val uri = Uri.parse(uriString)
+        val uri = uriString.toUri()
         return try {
             if (uri.scheme == "file") {
                 resolveSafeLocalFile(uri, uriString).inputStream()
@@ -248,7 +249,7 @@ class SafFileGateway @Inject constructor(
     }
 
     fun openOutputStream(uriString: String): OutputStream =
-        openTruncatedOutputStream(Uri.parse(uriString), uriString)
+        openTruncatedOutputStream(uriString.toUri(), uriString)
 
     fun createWorkTempFile(prefix: String, suffix: String): File {
         val dir = File(context.cacheDir, WORK_TEMP_DIR_NAME).apply { mkdirs() }
@@ -292,7 +293,7 @@ class SafFileGateway @Inject constructor(
         allowCancelAfterTruncate: Boolean = false,
     ) {
         if (isCancelled()) throw InterruptedOperationException()
-        val uri = Uri.parse(destinationUriString)
+        val uri = destinationUriString.toUri()
         try {
             if (uri.scheme == "file") {
                 val destFile = resolveSafeLocalFile(uri, destinationUriString)
@@ -338,7 +339,7 @@ class SafFileGateway @Inject constructor(
         destinationTreeUri: String,
         isCancelled: () -> Boolean = { false },
     ): ExtractionTarget {
-        val uri = Uri.parse(destinationTreeUri)
+        val uri = destinationTreeUri.toUri()
         if (uri.scheme == "file") {
             val dir = resolveSafeLocalFile(uri, destinationTreeUri)
             return com.aistudio.sevenzipmobile.data.engine.FileExtractionTarget(dir)

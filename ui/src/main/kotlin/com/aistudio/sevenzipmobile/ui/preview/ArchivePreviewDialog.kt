@@ -3,7 +3,7 @@ package com.aistudio.sevenzipmobile.ui.preview
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -103,7 +103,7 @@ fun ArchivePreviewDialog(
     var wordWrap by rememberSaveable { mutableStateOf(true) }
 
     val openInExternalApp: (ArchivePreviewContent) -> Unit = { content ->
-        val uri = Uri.parse(content.contentUriString)
+        val uri = content.contentUriString.toUri()
         val clip = ClipData.newRawUri("", uri)
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, content.mimeType)

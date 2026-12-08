@@ -23,7 +23,6 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name"
             android:theme="@style/Theme.SevenZipMobile.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -53,13 +52,27 @@
                 <data android:mimeType="application/vnd.ms-cab-compressed" />
             </intent-filter>
 
-            <intent-filter>
+            <intent-filter tools:targetApi="s">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:host="*" />
                 <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.zip" />
+                <data android:pathPattern=".*\\.7z" />
+                <data android:pathPattern=".*\\.tar" />
+                <data android:pathPattern=".*\\.gz" />
+                <data android:pathPattern=".*\\.tgz" />
+                <data android:pathPattern=".*\\.bz2" />
+                <data android:pathPattern=".*\\.tbz2" />
+                <data android:pathPattern=".*\\.xz" />
+                <data android:pathPattern=".*\\.txz" />
+                <data android:pathPattern=".*\\.lz4" />
+                <data android:pathPattern=".*\\.zst" />
+                <data android:pathPattern=".*\\.zstd" />
+                <data android:pathPattern=".*\\.iso" />
+                <data android:pathPattern=".*\\.cab" />
                 <data android:pathSuffix=".zip" />
                 <data android:pathSuffix=".7z" />
                 <data android:pathSuffix=".tar" />
