@@ -45,7 +45,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(SafeguardIntegrationRobolectricTest.AppClasspathRobolectricRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class SafeguardIntegrationRobolectricTest {
 
     class AppClasspathRobolectricRunner(testClass: Class<*>) : RobolectricTestRunner(testClass) {

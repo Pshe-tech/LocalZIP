@@ -896,6 +896,24 @@ class ArchiveEnginesTest {
     }
 
     @Test
+    fun `keystore cipher preserves existing corrupted fallback key instead of overwriting it`() {
+        val fallbackDir = tempFolder.newFolder("keystore_fallback_corrupted")
+        val keyFile = File(fallbackDir, ".transient_pwd.key")
+        val corruptedBytes = "short-corrupted-key".toByteArray(Charsets.UTF_8)
+        keyFile.writeBytes(corruptedBytes)
+
+        val cipher = KeystoreCipher(fallbackKeyDir = fallbackDir, forceFallbackForTesting = true)
+        assertThrows(java.io.IOException::class.java) {
+            cipher.encrypt("Secret123!".toCharArray())
+        }
+        assertEquals(
+            "Corrupted fallback key file must not be silently overwritten",
+            sha256(corruptedBytes),
+            sha256(keyFile.readBytes()),
+        )
+    }
+
+    @Test
     fun `stream engine detects inner tar ustar header when compound archive lacks tar filename stem`() {
         val rawTar = File(tempFolder.root, "inner_pack.tar")
         val cyrillicContent = "Содержимое файла внутри переименованного tar.gz".toByteArray(Charsets.UTF_8)

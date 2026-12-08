@@ -19,6 +19,7 @@ import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorOutputStream
+import org.tukaani.xz.LZMA2Options
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -494,9 +495,16 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
     }
 
     private fun wrapDecompressor(input: InputStream, format: ArchiveFormat): InputStream = when (format) {
-        ArchiveFormat.GZIP -> GzipCompressorInputStream(input, true)
+        ArchiveFormat.GZIP -> GzipCompressorInputStream.builder()
+            .setInputStream(input)
+            .setDecompressConcatenated(true)
+            .get()
         ArchiveFormat.BZIP2 -> BZip2CompressorInputStream(input, true)
-        ArchiveFormat.XZ -> XZCompressorInputStream(input, true, computeXzMemoryLimitKb())
+        ArchiveFormat.XZ -> XZCompressorInputStream.builder()
+            .setInputStream(input)
+            .setDecompressConcatenated(true)
+            .setMemoryLimitKiB(computeXzMemoryLimitKb())
+            .get()
         ArchiveFormat.LZ4 -> FramedLZ4CompressorInputStream(input, true)
         ArchiveFormat.ZSTD -> ZstdCompressorInputStream(input)
         else -> input
@@ -512,7 +520,10 @@ class StreamArchiveEngine @Inject constructor() : ArchiveFormatEngine {
                 maxHeapMb < 384L -> 4
                 else -> 5
             }
-            XZCompressorOutputStream(output, preset)
+            XZCompressorOutputStream.builder()
+                .setOutputStream(output)
+                .setLzma2Options(LZMA2Options(preset))
+                .get()
         }
         ArchiveFormat.LZ4 -> FramedLZ4CompressorOutputStream(output)
         ArchiveFormat.ZSTD -> ZstdCompressorOutputStream(output)

@@ -6,8 +6,11 @@ import android.security.keystore.KeyProperties
 import com.aistudio.sevenzipmobile.data.engine.replaceFileAtomically
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
@@ -65,11 +68,11 @@ class KeystoreCipher(
             }
             ivBase64.startsWith(PREFIX_KEYSTORE) -> {
                 val iv = Base64.getDecoder().decode(ivBase64.removePrefix(PREFIX_KEYSTORE))
-                decryptBytes(getOrCreateKeystoreKey(forceRecreate = false), iv, ciphertext)
+                decryptBytes(getOrCreateKeystoreKey(), iv, ciphertext)
             }
             else -> {
                 val iv = Base64.getDecoder().decode(ivBase64)
-                decryptBytes(getOrCreateKeystoreKey(forceRecreate = false), iv, ciphertext)
+                decryptBytes(getOrCreateKeystoreKey(), iv, ciphertext)
             }
         }
         return try {
@@ -81,12 +84,7 @@ class KeystoreCipher(
 
     private fun encryptWithAndroidKeystore(plainBytes: ByteArray): EncryptedSecret {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        val initialized = runCatching {
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey(forceRecreate = false))
-        }
-        if (initialized.isFailure) {
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey(forceRecreate = true))
-        }
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
         val encrypted = cipher.doFinal(plainBytes)
         val encoder = Base64.getEncoder()
         return EncryptedSecret(
@@ -114,14 +112,9 @@ class KeystoreCipher(
         return cipher.doFinal(ciphertext)
     }
 
-    private fun getOrCreateKeystoreKey(forceRecreate: Boolean): SecretKey {
+    private fun getOrCreateKeystoreKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (forceRecreate) {
-            runCatching { keyStore.deleteEntry(KEY_ALIAS) }
-        } else {
-            val existing = runCatching { keyStore.getKey(KEY_ALIAS, null) as? SecretKey }.getOrNull()
-            if (existing != null) return existing
-        }
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
 
         val keyGenerator = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES,
@@ -145,12 +138,17 @@ class KeystoreCipher(
             restrictPermissions(fallbackKeyDir)
         }
         val keyFile = File(fallbackKeyDir, FALLBACK_KEY_FILE)
-        val existingBytes = runCatching {
-            if (keyFile.exists()) keyFile.readBytes() else null
-        }.getOrNull()
+        val existingBytes = try {
+            Files.readAllBytes(keyFile.toPath())
+        } catch (_: NoSuchFileException) {
+            null
+        }
 
-        if (existingBytes != null && existingBytes.size == FALLBACK_KEY_BYTES) {
+        if (existingBytes != null) {
             return try {
+                if (existingBytes.size != FALLBACK_KEY_BYTES) {
+                    throw IOException("Invalid fallback key length: ${existingBytes.size}")
+                }
                 SecretKeySpec(existingBytes, "AES")
             } finally {
                 existingBytes.fill(0)

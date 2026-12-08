@@ -43,7 +43,7 @@ dependencies {
   implementation(libs.zip4j)
   implementation(libs.tukaani.xz)
   implementation(libs.lz4.java)
-  implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
+  implementation(variantOf(libs.zstd.jni) { artifactType("aar") })
   implementation(libs.libarchive.android)
 
   constraints {

@@ -1,6 +1,11 @@
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
+# Room / WorkManager instantiates generated RoomDatabase implementations (WorkDatabase_Impl) via reflection.
+-keepclassmembers class * extends androidx.room.RoomDatabase {
+    public <init>();
+}
+
 -keep class org.apache.commons.compress.** { *; }
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.apache.commons.io.**
