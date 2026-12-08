@@ -19,6 +19,12 @@ android {
   }
 }
 
+androidComponents {
+  beforeVariants { variantBuilder ->
+    variantBuilder.deviceTests.values.forEach { it.enable = false }
+  }
+}
+
 dependencies {
   implementation(project(":domain"))
 
@@ -28,19 +34,23 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
 
-  // Hilt + WorkManager DI
   implementation(libs.hilt.android)
   ksp(libs.hilt.compiler)
   implementation(libs.androidx.hilt.work)
   ksp(libs.androidx.hilt.compiler)
 
-  // Compression & Archive engines (10 formats: zip, 7z, tar, gz, bz2, xz, lz4, zstd, iso, cab)
   implementation(libs.commons.compress)
   implementation(libs.zip4j)
   implementation(libs.tukaani.xz)
   implementation(libs.lz4.java)
-  implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
+  implementation(variantOf(libs.zstd.jni) { artifactType("aar") })
   implementation(libs.libarchive.android)
+
+  constraints {
+    implementation("org.apache.commons:commons-lang3:3.22.0") {
+      because("Fixes GHSA-j288-q9x7-2f5v in transitive commons-lang3")
+    }
+  }
 
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)

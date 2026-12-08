@@ -1,4 +1,4 @@
-Branch: main (stable release)
+Branch: dev (version 1.0.1 updates)
 
 A local, standalone Android archiver in Material Design 3 style, operating strictly through the Storage Access Framework (SAF) with no network permissions, ads, or telemetry.
 
@@ -8,3 +8,8 @@ Supported formats:
 - Editing (adding and removing files): zip, 7z, tar
 - AES-256 encryption: zip and 7z
 - RAR is intentionally unsupported (proprietary libraries excluded)
+
+Changes in this branch:
+- Streaming SAF archive handling and preview size limits
+- Updated UI screens, state restoration, and R8 release rules
+- Unit, Robolectric, and Android 14 instrumentation tests
