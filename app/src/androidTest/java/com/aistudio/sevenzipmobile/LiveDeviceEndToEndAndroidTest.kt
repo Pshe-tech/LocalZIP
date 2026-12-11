@@ -67,7 +67,7 @@ class LiveDeviceEndToEndAndroidTest {
     fun nativeJni_libarchiveIso9660AndZstd16KbRoundtripOnLiveDevice() {
         val extRoot = createExternalTestDir("native_jni_test")
         try {
-            // 1. Native x86_64 libzstd-jni-1.5.7-12.so + lz4-java 1.15.0 roundtrip
+            // 1. Native x86_64 libzstd-jni-1.5.7-12.so and Commons Compress LZ4 roundtrip
             val streamEngine = StreamArchiveEngine()
             val expectedZstd = "Native 16KB Zstandard & LZ4 payload on Android 14 x86_64!".repeat(64).toByteArray()
             for (fmt in listOf(ArchiveFormat.ZSTD, ArchiveFormat.LZ4)) {

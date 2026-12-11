@@ -24,6 +24,13 @@ import com.aistudio.sevenzipmobile.domain.model.ArchiveFormat
 import com.aistudio.sevenzipmobile.domain.model.ArchivePreviewContent
 import com.aistudio.sevenzipmobile.domain.model.ArchiveResult
 import com.aistudio.sevenzipmobile.domain.security.ArchiveDomainException
+import com.aistudio.sevenzipmobile.domain.model.SafSourceItem
+import com.aistudio.sevenzipmobile.domain.model.OperationProgress
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -44,19 +51,19 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-@RunWith(SafeguardIntegrationRobolectricTest.AppClasspathRobolectricRunner::class)
-@Config(sdk = [34])
-class SafeguardIntegrationRobolectricTest {
+class AppClasspathRobolectricRunner(testClass: Class<*>) : RobolectricTestRunner(testClass) {
+    override fun createClassLoaderConfig(method: FrameworkMethod): InstrumentationConfiguration =
+        InstrumentationConfiguration.Builder(super.createClassLoaderConfig(method))
+            .doNotAcquirePackage("org.apache.commons.compress")
+            .doNotAcquirePackage("org.apache.commons.io")
+            .doNotAcquirePackage("com.github.luben.zstd")
+            .doNotAcquirePackage("org.tukaani.xz")
+            .build()
+}
 
-    class AppClasspathRobolectricRunner(testClass: Class<*>) : RobolectricTestRunner(testClass) {
-        override fun createClassLoaderConfig(method: FrameworkMethod): InstrumentationConfiguration =
-            InstrumentationConfiguration.Builder(super.createClassLoaderConfig(method))
-                .doNotAcquirePackage("org.apache.commons.compress")
-                .doNotAcquirePackage("org.apache.commons.io")
-                .doNotAcquirePackage("com.github.luben.zstd")
-                .doNotAcquirePackage("org.tukaani.xz")
-                .build()
-    }
+@RunWith(AppClasspathRobolectricRunner::class)
+@Config(sdk = [34, 36])
+class SafeguardIntegrationRobolectricTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -105,7 +112,7 @@ class SafeguardIntegrationRobolectricTest {
 
     @Test
     fun `copyTempFileToUri aborts mid-stream when allowCancelAfterTruncate is true for new archive creation`() {
-        val newBacking = File(tempFolder.root, "new_created_archive.zip")
+        val newBacking = File(tempFolder.root, "new_created_archive.zip").apply { writeText("prior document") }
         TestSafContentProvider.backingFiles["/new.zip"] = newBacking
         val safUri = "content://${TestSafContentProvider.AUTHORITY}/new.zip"
 
@@ -127,6 +134,32 @@ class SafeguardIntegrationRobolectricTest {
                 isCancelled = cancelMidStream,
                 allowCancelAfterTruncate = true,
             )
+        }
+        assertEquals("prior document", newBacking.readText())
+    }
+
+    @Test
+    fun `concurrent adds to one SAF archive retain every entry`() = runBlocking {
+        val repository = ArchiveRepositoryImpl(context, gateway, ZipArchiveEngine(), SevenZipArchiveEngine(),
+            StreamArchiveEngine(), LibarchiveEngine(), PreviewCacheManager(context))
+        val archive = tempFolder.newFile("shared.zip")
+        val uri = "content://${TestSafContentProvider.AUTHORITY}/shared.zip"
+        TestSafContentProvider.backingFiles["/shared.zip"] = archive
+        java.util.zip.ZipOutputStream(archive.outputStream()).use {
+            it.putNextEntry(java.util.zip.ZipEntry("initial.txt"))
+            it.closeEntry()
+        }
+        val sources = (1..4).map { number ->
+            val file = tempFolder.newFile("item-$number.txt").apply { writeText("item $number") }
+            TestSafContentProvider.backingFiles["/${file.name}"] = file
+            SafSourceItem("content://${TestSafContentProvider.AUTHORITY}/${file.name}", file.name, false, file.length())
+        }
+        sources.map { source ->
+            async(Dispatchers.IO) { repository.addEntries(uri, "shared.zip", listOf(source), null).last() }
+        }.awaitAll().forEach { assertTrue(it.toString(), it is OperationProgress.Succeeded) }
+        java.util.zip.ZipFile(archive).use {
+            assertEquals(sources.map { source -> source.displayName }.toSet() + "initial.txt",
+                it.entries().toList().map { entry -> entry.name }.toSet())
         }
     }
 

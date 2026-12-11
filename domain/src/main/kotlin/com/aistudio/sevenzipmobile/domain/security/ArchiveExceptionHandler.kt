@@ -22,7 +22,6 @@ object ArchiveExceptionHandler {
         "net.lingala.zip4j.",
         "org.apache.commons.compress.",
         "org.tukaani.xz.",
-        "net.jpountz.",
         "com.github.luben.zstd.",
         "me.zhanghai.android.libarchive.",
         "java.util.zip.",

@@ -25,7 +25,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.FilterOutputStream
+import android.os.ParcelFileDescriptor
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -37,6 +38,23 @@ class SafFileGateway @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
     private val resolver = context.contentResolver
+
+    private val journal = DocumentWriteJournal(
+        File(context.noBackupFilesDir, "pending-documents"),
+        ::openProviderInput,
+        { uri -> openTruncatedOutputStream(uri.toUri(), uri) },
+        { value ->
+            val uri = value.toUri()
+            if (android.provider.DocumentsContract.isDocumentUri(context, uri)) {
+                "${uri.authority}/${android.provider.DocumentsContract.getDocumentId(uri)}"
+            } else value
+        },
+    )
+
+    fun recoverPendingWrites() = journal.recoverPending()
+
+    private fun openProviderInput(uri: String): InputStream =
+        resolver.openInputStream(uri.toUri()) ?: throw IOException("Cannot read document: $uri")
 
     private val protectedAppDirs: List<File> by lazy {
         buildList<File> {
@@ -119,7 +137,7 @@ class SafFileGateway @Inject constructor(
             return !file.exists() || file.delete()
         }
         val doc = DocumentFile.fromSingleUri(context, uri) ?: return false
-        return !doc.exists() || doc.delete()
+        return journal.delete(uriString) { !doc.exists() || doc.delete() }
     }
 
     fun inspectArchiveMetadata(uriString: String): ArchiveMetadata? {
@@ -240,8 +258,7 @@ class SafFileGateway @Inject constructor(
             if (uri.scheme == "file") {
                 resolveSafeLocalFile(uri, uriString).inputStream()
             } else {
-                resolver.openInputStream(uri)
-                    ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open input stream: $uriString"))
+                journal.open(uriString)
             }
         } catch (t: Throwable) {
             throw translatePlatformIoThrowable(t)
@@ -284,7 +301,7 @@ class SafFileGateway @Inject constructor(
      * Commits a verified temporary archive file to a SAF or file destination URI.
      * When [allowCancelAfterTruncate] is false (default for modifying an existing user archive),
      * cancellation is checked before truncating the target URI, and once truncation starts the
-     * commit completes atomically to prevent corrupting or zeroing the user's archive.
+     * original is journaled before replacement and the provider contents are verified on close.
      */
     fun copyTempFileToUri(
         tempFile: File,
@@ -320,8 +337,8 @@ class SafFileGateway @Inject constructor(
             } else {
                 { false }
             }
-            tempFile.inputStream().use { input ->
-                openTruncatedOutputStream(uri, destinationUriString).use { output ->
+            journal.replace(destinationUriString, tempFile) { output ->
+                tempFile.inputStream().use { input ->
                     copyStreamWithProgress(
                         input = input,
                         output = output,
@@ -465,59 +482,38 @@ class SafFileGateway @Inject constructor(
                 return FileOutputStream(file, false)
             }
 
-            val descriptor = openWritableDescriptor(uri)
-            if (descriptor != null) {
+            for (mode in listOf("rwt", "wt", "rw", "w")) {
+                val descriptor = try {
+                    resolver.openFileDescriptor(uri, mode)
+                } catch (_: FileNotFoundException) {
+                    continue
+                } catch (_: IllegalArgumentException) {
+                    continue
+                } catch (_: UnsupportedOperationException) {
+                    continue
+                } ?: continue
+                val output = object : ParcelFileDescriptor.AutoCloseOutputStream(descriptor) {
+                    override fun close() {
+                        runCatching { fd.sync() }
+                        super.close()
+                    }
+                }
                 try {
-                    val fos = FileOutputStream(descriptor.fileDescriptor)
-                    runCatching {
-                        fos.channel.truncate(0L)
-                        fos.channel.position(0L)
+                    if ('t' !in mode) {
+                        // Plain write modes have provider-specific truncation semantics.
+                        output.channel.truncate(0L).position(0L)
                     }
-                    return object : FilterOutputStream(fos) {
-                        override fun write(b: ByteArray, off: Int, len: Int) {
-                            try {
-                                out.write(b, off, len)
-                            } catch (t: Throwable) {
-                                throw translatePlatformIoThrowable(t)
-                            }
-                        }
-
-                        override fun close() {
-                            try {
-                                runCatching { fos.fd.sync() }
-                                super.close()
-                            } finally {
-                                runCatching { descriptor.close() }
-                            }
-                        }
-                    }
+                    return output
                 } catch (t: Throwable) {
-                    runCatching { descriptor.close() }
+                    runCatching { output.close() }
                     throw t
                 }
             }
-
-            for (mode in listOf("wt", "rwt", "w")) {
-                val stream = runCatching { resolver.openOutputStream(uri, mode) }
-                    .onFailure { if (it is SecurityException) throw it }
-                    .getOrNull()
-                if (stream != null) return stream
-            }
-
-            return resolver.openOutputStream(uri)
-                ?: throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open output stream: $errorContext"))
+            throw ArchiveDomainException(ArchiveError.AccessDenied("Cannot open output stream: $errorContext"))
         } catch (t: Throwable) {
             throw translatePlatformIoThrowable(t)
         }
     }
-
-    private fun openWritableDescriptor(uri: Uri) =
-        runCatching { resolver.openFileDescriptor(uri, "rwt") }
-            .onFailure { if (it is SecurityException) throw it }
-            .getOrNull()
-            ?: runCatching { resolver.openFileDescriptor(uri, "rw") }
-                .onFailure { if (it is SecurityException) throw it }
-                .getOrNull()
 
     private fun translatePlatformIoThrowable(throwable: Throwable): Throwable {
         if (throwable is ArchiveDomainException || throwable is InterruptedOperationException) {
@@ -624,17 +620,7 @@ class SafFileGateway @Inject constructor(
                 ?: createDocumentResilient(parentDir, mimeType, fileName, safeLeaf)
                 ?: throw IOException("Failed to create SAF file: $relativePath")
             childrenMap[targetDoc.name ?: safeLeaf] = targetDoc
-            val out = openTruncatedOutputStream(targetDoc.uri, relativePath)
-            stagedFile.inputStream().use { input ->
-                out.use { output ->
-                    copyStreamWithProgress(
-                        input = input,
-                        output = output,
-                        isCancelled = isCancelled,
-                        onChunkCopied = {},
-                    )
-                }
-            }
+            copyTempFileToUri(stagedFile, targetDoc.uri.toString(), isCancelled)
         }
 
         private fun createDocumentResilient(

@@ -24,7 +24,6 @@ kotlinxSerialization = "1.11.0"
 commonsCompress = "1.28.0"
 zip4j = "2.11.5"
 xz = "1.12"
-lz4Java = "1.15.0"
 zstdJni = "1.5.7-12"
 libarchiveAndroid = "1.1.6"
 turbine = "1.2.1"
@@ -69,7 +68,6 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
 zip4j = { group = "net.lingala.zip4j", name = "zip4j", version.ref = "zip4j" }
 tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "xz" }
-lz4-java = { group = "at.yawk.lz4", name = "lz4-java", version.ref = "lz4Java" }
 zstd-jni = { group = "com.github.luben", name = "zstd-jni", version.ref = "zstdJni" }
 libarchive-android = { group = "me.zhanghai.android.libarchive", name = "library", version.ref = "libarchiveAndroid" }
 turbine = { group = "app.cash.turbine", name = "turbine", version.ref = "turbine" }

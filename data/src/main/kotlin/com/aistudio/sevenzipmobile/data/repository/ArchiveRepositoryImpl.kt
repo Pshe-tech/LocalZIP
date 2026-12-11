@@ -64,6 +64,7 @@ class ArchiveRepositoryImpl @Inject constructor(
     private val previewCacheManager: PreviewCacheManager,
 ) : ArchiveRepository {
 
+    private val archiveWriteMutex = Mutex()
     private val recentMutex = Mutex()
     private val recentFile = File(context.filesDir, RECENT_ARCHIVES_FILE)
     private val recentState = MutableStateFlow(loadRecentFromDisk())
@@ -277,47 +278,30 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempOut: File? = null
         try {
-            ensureStaleWorkTempCleaned()
-            val expandedSources = safGateway.expandInputSources(sources, isCancelled)
-            val createdCount = when (format) {
-                ArchiveFormat.ZIP -> {
-                    tempOut = safGateway.createWorkTempFile("create_", ".zip")
-                    val count = zipEngine.create(tempOut, expandedSources, password, isCancelled, observer)
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
-                    count
-                }
-                ArchiveFormat.SEVEN_Z -> {
-                    tempOut = safGateway.createWorkTempFile("create_", ".7z")
-                    val count = sevenZipEngine.create(tempOut, expandedSources, password, isCancelled, observer)
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
-                    count
-                }
-                ArchiveFormat.TAR,
-                ArchiveFormat.GZIP,
-                ArchiveFormat.BZIP2,
-                ArchiveFormat.XZ,
-                ArchiveFormat.LZ4,
-                ArchiveFormat.ZSTD -> {
-                    tempOut = safGateway.createWorkTempFile("create_", ".${format.primaryExtension}")
-                    val count = tempOut.outputStream().use { out ->
-                        streamEngine.create(out, format, expandedSources, isCancelled, observer)
+            archiveWriteMutex.withLock {
+                ensureStaleWorkTempCleaned()
+                val expandedSources = safGateway.expandInputSources(sources, isCancelled)
+                val output = safGateway.createWorkTempFile("create_", ".${format.primaryExtension}")
+                tempOut = output
+                val createdCount = when (format) {
+                    ArchiveFormat.ZIP -> zipEngine.create(output, expandedSources, password, isCancelled, observer)
+                    ArchiveFormat.SEVEN_Z -> sevenZipEngine.create(output, expandedSources, password, isCancelled, observer)
+                    ArchiveFormat.TAR, ArchiveFormat.GZIP, ArchiveFormat.BZIP2,
+                    ArchiveFormat.XZ, ArchiveFormat.LZ4, ArchiveFormat.ZSTD -> output.outputStream().use {
+                        streamEngine.create(it, format, expandedSources, isCancelled, observer)
                     }
-                    safGateway.copyTempFileToUri(tempOut, destinationUri, isCancelled, allowCancelAfterTruncate = true)
-                    count
+                    ArchiveFormat.ISO, ArchiveFormat.CAB -> throw ArchiveDomainException(
+                        ArchiveError.UnsupportedOperation("${format.displayName} is read-only"),
+                    )
                 }
-                ArchiveFormat.ISO,
-                ArchiveFormat.CAB -> throw ArchiveDomainException(
-                    ArchiveError.UnsupportedOperation("${format.displayName} is read-only"),
-                )
+                safGateway.copyTempFileToUri(output, destinationUri, isCancelled, allowCancelAfterTruncate = true)
+                safGateway.tryTakePersistablePermission(destinationUri, writeable = true)
+                refreshRecentMetadataSafely(destinationUri)
+                send(OperationProgress.Succeeded(OperationType.CREATE, destinationName, createdCount))
             }
-            safGateway.tryTakePersistablePermission(destinationUri, writeable = true)
-            refreshRecentMetadataSafely(destinationUri)
-            send(OperationProgress.Succeeded(OperationType.CREATE, destinationName, createdCount))
         } catch (_: InterruptedOperationException) {
-            runCatching { safGateway.deleteSafDocument(destinationUri) }
             send(OperationProgress.Cancelled)
         } catch (c: CancellationException) {
-            runCatching { safGateway.deleteSafDocument(destinationUri) }
             throw c
         } catch (t: Throwable) {
             send(OperationProgress.Failed(OperationType.CREATE, ArchiveExceptionHandler.handle(t)))
@@ -339,43 +323,45 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempArchive: File? = null
         try {
-            ensureStaleWorkTempCleaned()
-            val metadata = safGateway.inspectArchiveMetadata(archiveUri)
-            val format = ArchiveFormat.fromFileName(archiveName)
-                ?: metadata?.format
-                ?: throw ArchiveDomainException(ArchiveError.UnsupportedFormat(archiveName.ifBlank { archiveUri }))
-            val target = safGateway.createExtractionTarget(destinationTreeUri, isCancelled)
-            val extractedCount = if (streamEngine.supports(format)) {
-                streamEngine.extractFromStream(
-                    openStream = { safGateway.openInputStream(archiveUri) },
-                    compressedSizeBytes = metadata?.sizeBytes ?: 0L,
-                    format = format,
-                    fileName = archiveName,
-                    target = target,
-                    selectedPaths = selectedPaths,
-                    isCancelled = isCancelled,
-                    observer = observer,
-                )
-            } else {
-                val copied = safGateway.copyUriToTempFile(
-                    uriString = archiveUri,
-                    suffix = ".${format.primaryExtension}",
-                    isCancelled = isCancelled,
-                )
-                tempArchive = copied
-                val engine = selectEngine(format)
-                engine.extract(
-                    archiveFile = copied,
-                    format = format,
-                    fileName = archiveName,
-                    target = target,
-                    selectedPaths = selectedPaths,
-                    password = password,
-                    isCancelled = isCancelled,
-                    observer = observer,
-                )
+            archiveWriteMutex.withLock {
+                ensureStaleWorkTempCleaned()
+                val metadata = safGateway.inspectArchiveMetadata(archiveUri)
+                val format = ArchiveFormat.fromFileName(archiveName)
+                    ?: metadata?.format
+                    ?: throw ArchiveDomainException(ArchiveError.UnsupportedFormat(archiveName.ifBlank { archiveUri }))
+                val target = safGateway.createExtractionTarget(destinationTreeUri, isCancelled)
+                val extractedCount = if (streamEngine.supports(format)) {
+                    streamEngine.extractFromStream(
+                        openStream = { safGateway.openInputStream(archiveUri) },
+                        compressedSizeBytes = metadata?.sizeBytes ?: 0L,
+                        format = format,
+                        fileName = archiveName,
+                        target = target,
+                        selectedPaths = selectedPaths,
+                        isCancelled = isCancelled,
+                        observer = observer,
+                    )
+                } else {
+                    val copied = safGateway.copyUriToTempFile(
+                        uriString = archiveUri,
+                        suffix = ".${format.primaryExtension}",
+                        isCancelled = isCancelled,
+                    )
+                    tempArchive = copied
+                    val engine = selectEngine(format)
+                    engine.extract(
+                        archiveFile = copied,
+                        format = format,
+                        fileName = archiveName,
+                        target = target,
+                        selectedPaths = selectedPaths,
+                        password = password,
+                        isCancelled = isCancelled,
+                        observer = observer,
+                    )
+                }
+                send(OperationProgress.Succeeded(OperationType.EXTRACT, archiveName, extractedCount))
             }
-            send(OperationProgress.Succeeded(OperationType.EXTRACT, archiveName, extractedCount))
         } catch (_: InterruptedOperationException) {
             send(OperationProgress.Cancelled)
         } catch (c: CancellationException) {
@@ -521,7 +507,7 @@ class ArchiveRepositoryImpl @Inject constructor(
         if (deleteBackingFiles) {
             for (uriString in uriStrings) {
                 try {
-                    if (safGateway.deleteSafDocument(uriString)) {
+                    if (archiveWriteMutex.withLock { safGateway.deleteSafDocument(uriString) }) {
                         deletedCount++
                     } else {
                         failedUris += uriString
@@ -596,17 +582,20 @@ class ArchiveRepositoryImpl @Inject constructor(
 
         var tempIn: File? = null
         try {
-            ensureStaleWorkTempCleaned()
-            val format = resolveFormat(archiveName, archiveUri)
-            if (!format.canModifyEntries) {
-                throw ArchiveDomainException(
-                    ArchiveError.UnsupportedOperation("$unsupportedVerb is not supported for ${format.displayName}"),
-                )
+            archiveWriteMutex.withLock {
+                ensureStaleWorkTempCleaned()
+                val format = resolveFormat(archiveName, archiveUri)
+                if (!format.canModifyEntries) {
+                    throw ArchiveDomainException(
+                        ArchiveError.UnsupportedOperation("$unsupportedVerb is not supported for ${format.displayName}"),
+                    )
+                }
+                val input = safGateway.copyUriToTempFile(archiveUri, ".${format.primaryExtension}", isCancelled)
+                tempIn = input
+                val count = block(format, input, isCancelled, observer)
+                refreshRecentMetadataSafely(archiveUri)
+                send(OperationProgress.Succeeded(operationType, archiveName, count))
             }
-            tempIn = safGateway.copyUriToTempFile(archiveUri, ".${format.primaryExtension}", isCancelled)
-            val count = block(format, tempIn, isCancelled, observer)
-            refreshRecentMetadataSafely(archiveUri)
-            send(OperationProgress.Succeeded(operationType, archiveName, count))
         } catch (_: InterruptedOperationException) {
             send(OperationProgress.Cancelled)
         } catch (c: CancellationException) {

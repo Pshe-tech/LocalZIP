@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -65,11 +66,14 @@ class StagedOutputStream(
 
     fun commit() {
         if (aborted || committed) return
-        delegate.flush()
-        closeDelegateQuietly()
         try {
+            delegate.close()
+            delegateClosed = true
             onCommit(tempFile)
             committed = true
+        } catch (failure: Throwable) {
+            abort()
+            throw failure
         } finally {
             if (tempFile.exists()) {
                 tempFile.delete()
@@ -164,17 +168,8 @@ internal fun replaceFileAtomically(stagedFile: File, targetFile: File) {
             StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE,
         )
-    } catch (_: Exception) {
-        try {
-            Files.move(
-                stagedFile.toPath(),
-                targetFile.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        } catch (_: Exception) {
-            stagedFile.copyTo(targetFile, overwrite = true)
-            stagedFile.delete()
-        }
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(stagedFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
 }
 
